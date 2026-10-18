@@ -11,6 +11,19 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build
         run: swift build -c release
+      - name: Focusrite guard rules (synthetic device)
+        run: ./Scripts/guard-test.sh
+      - name: Golden test (static encoder == ffmpeg CLI, byte for byte)
+        run: |
+          brew install ffmpeg
+          PIN="$(sed -n 's/^VER="\(.*\)"/\1/p' Scripts/build-ffmpeg.sh)"
+          HAVE="$(ffmpeg -version | sed -n 's/^ffmpeg version \([0-9.]*\).*/\1/p')"
+          if [ "$HAVE" != "$PIN" ]; then
+            echo "::notice::brew ffmpeg $HAVE != pinned $PIN, golden test skipped (bump build-ffmpeg.sh)"
+            exit 0
+          fi
+          ./Scripts/golden-test.sh 640
+          ./Scripts/golden-test.sh 448
       - name: Bundle + DMG (smoke)
         run: |
           export VERSION="0.0.0-ci"

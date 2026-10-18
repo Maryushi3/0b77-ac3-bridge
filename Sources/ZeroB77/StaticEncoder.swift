@@ -7,6 +7,13 @@ final class StaticEncoder: @unchecked Sendable {
     static let pcmBytes = Int(ZB77_PCM_BYTES)     // 18432
     static let spdifBytes = Int(ZB77_SPDIF_BYTES) // 6144
 
+    /// Linked in and opens: the ffmpeg fallback (and its preflight) is moot.
+    static let isAvailable: Bool = {
+        guard let e = try? StaticEncoder(bitrate: 640) else { return false }
+        e.close()
+        return true
+    }()
+
     private var handle: OpaquePointer?
     private let lock = NSLock()
 
@@ -15,7 +22,7 @@ final class StaticEncoder: @unchecked Sendable {
         guard let h = zb77_open(Int32(bitrate), &err, err.count) else {
             throw NSError(domain: "0B77", code: 10,
                           userInfo: [NSLocalizedDescriptionKey:
-                              "Static encoder failed: \(String(cString: err))"])
+                              "Static encoder failed: \(Self.string(err))"])
         }
         handle = h
     }
@@ -45,6 +52,10 @@ final class StaticEncoder: @unchecked Sendable {
             zb77_close(h)
             handle = nil
         }
+    }
+
+    private static func string(_ c: [CChar]) -> String {
+        String(decoding: c.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
     }
 
     private func locked<T>(_ f: (OpaquePointer) throws -> T) rethrows -> T {

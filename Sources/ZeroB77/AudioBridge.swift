@@ -1,13 +1,26 @@
 import CoreAudio
 import Foundation
+import os
 
-/// Full-duplex bridge: 6ch in (virtual device) -> ffmpeg AC-3/SPDIF -> stereo pair out.
+/// Full-duplex bridge: 6ch in (virtual device) -> AC-3/SPDIF -> stereo pair out.
 /// Mirrors the Python prototype's buffering: prefill frames before starting,
 /// drop whole frames past prefill+3, count drops/underruns.
+///
+/// Threading: the IOProcs run directly on the HAL IO threads and never
+/// allocate or block — they only touch preallocated rings under an unfair
+/// lock (short memcpy-sized critical sections). Encoding happens on one pump
+/// thread, which stop() joins before the encoder is torn down.
 final class AudioBridge: @unchecked Sendable {
     static let sampleRate = 48000.0
     /// One AC-3 frame in IEC 61937 = 1536 stereo s16 samples.
     static let frameBytes = 1536 * 4
+
+    /// Queued-frame slots: maxBuf is at most 8 + 3.
+    private static let slotCount = 16
+    /// Input ring: ~1 s of 6ch s16 (a multiple of 6 keeps channels aligned).
+    private static let inRingSamples = 48000 * 6
+    /// Largest HAL buffer staged in one output callback (frames).
+    private static let maxIOFrames = 8192
 
     let inDevice: AudioDeviceID
     let outDevice: AudioDeviceID
@@ -16,33 +29,49 @@ final class AudioBridge: @unchecked Sendable {
     /// 1-based first input channel (captures it and the next 5 = the 5.1 bank).
     let firstInChannel: Int
     let bitrate: Int
-    var prefill: Int { didSet { prefill = max(1, min(8, prefill)) } }
 
-    var maxBuf: Int { prefill + 3 }
+    var prefill: Int {
+        get { lock.lock(); defer { lock.unlock() }; return _prefill }
+        set { lock.lock(); _prefill = max(1, min(8, newValue)); lock.unlock() }
+    }
 
-    private let lock = NSLock()
-    private var _buf: [Data] = []          // complete IEC frames from ffmpeg
-    private var _cur: Data?                // frame currently being consumed
-    private var _pos = 0
+    // Everything below `lock` is shared with the IO threads and the pump.
+    private let lock = OSAllocatedUnfairLock()
+    private var _prefill: Int
+    private var _running = false
     private var _playing = false
     private var _drops = 0
     private var _underruns = 0
     private var _inPeak: Float = 0 // max |sample| on input since last stats read
+    private var _failure: String?  // static encoder error (pump stopped)
+    // Encoded IEC frames: slots[qHead ..< qHead+qCount] (mod slotCount).
+    private let slots: UnsafeMutablePointer<UInt8>
+    private var qHead = 0
+    private var qCount = 0
+    // Frame being played out, copied off the queue so drops never touch it.
+    private let curFrame: UnsafeMutablePointer<UInt8>
+    private var curValid = false
+    private var curPos = 0
+    // 6ch s16 input ring; monotonically increasing sample counters.
+    private let inRing: UnsafeMutablePointer<Int16>
+    private var inWrite = 0
+    private var inRead = 0
+    /// Output callback staging (stereo s16), IO thread only.
+    private let outScratch: UnsafeMutablePointer<Int16>
 
-    private let inCond = NSCondition()
-    private var _inQueue: [Data] = []      // raw 6ch s16le chunks for ffmpeg stdin
+    private let inSignal = DispatchSemaphore(value: 0)
+    private let pumps = DispatchGroup()
 
-    private var _running = false
+    // Main thread only (start/stop/isAlive).
     private var encoder: EncoderProcess?
     private var staticEnc: StaticEncoder?
     private var staticMode = false
-    private var pending = Data() // sub-unit input remainder (static path)
     private var inProcID: AudioDeviceIOProcID?
     private var outProcID: AudioDeviceIOProcID?
-    private var inFormat = AudioStreamBasicDescription()
-    private var outFormat = AudioStreamBasicDescription()
-    private var outChannels = 2
-    private var warnedFormat = false
+
+    // Set in start() before the IOProcs exist; read-only afterwards.
+    private var inFormats: [AudioStreamBasicDescription] = []
+    private var outFormats: [AudioStreamBasicDescription] = []
 
     struct Stats {
         let fill: Int
@@ -56,7 +85,7 @@ final class AudioBridge: @unchecked Sendable {
 
     var stats: Stats {
         lock.lock()
-        let s = Stats(fill: _buf.count, maxBuf: maxBuf, drops: _drops,
+        let s = Stats(fill: qCount, maxBuf: _prefill + 3, drops: _drops,
                       underruns: _underruns, playing: _playing, inPeak: _inPeak)
         _inPeak = 0
         lock.unlock()
@@ -64,36 +93,53 @@ final class AudioBridge: @unchecked Sendable {
     }
 
     var isAlive: Bool {
-        lock.lock(); let r = _running; lock.unlock()
-        guard r else { return false }
+        lock.lock(); let r = _running, failed = _failure != nil; lock.unlock()
+        guard r, !failed else { return false }
         if staticMode { return staticEnc != nil }
         guard let e = encoder else { return false }
         return e.isAlive
     }
 
-    var lastEncoderError: String { encoder?.stderrLast ?? "" }
+    var lastEncoderError: String {
+        lock.lock(); let f = _failure; lock.unlock()
+        return f ?? encoder?.stderrLast ?? ""
+    }
+
+    /// Engine choice: static in-process encode by default (no pipes, no
+    /// child); ZB77_SUBPROCESS=1 forces the ffmpeg-child path.
+    static var forceSubprocess: Bool {
+        ProcessInfo.processInfo.environment["ZB77_SUBPROCESS"] != nil
+    }
 
     init(inDevice: AudioDeviceID, outDevice: AudioDeviceID,
          firstChannel: Int, firstInChannel: Int, bitrate: Int, prefill: Int) {
         self.inDevice = inDevice
         self.outDevice = outDevice
-        self.firstChannel = firstChannel
+        self.firstChannel = max(1, firstChannel)
         self.firstInChannel = max(1, firstInChannel)
         self.bitrate = bitrate
-        self.prefill = max(1, min(8, prefill))
+        self._prefill = max(1, min(8, prefill))
+        slots = .allocate(capacity: Self.slotCount * Self.frameBytes)
+        curFrame = .allocate(capacity: Self.frameBytes)
+        inRing = .allocate(capacity: Self.inRingSamples)
+        outScratch = .allocate(capacity: Self.maxIOFrames * 2)
+    }
+
+    deinit {
+        slots.deallocate()
+        curFrame.deallocate()
+        inRing.deallocate()
+        outScratch.deallocate()
     }
 
     // MARK: - control
 
     func start() throws {
-        // Engine choice: static in-process encode by default (no pipes, no
-        // child); subprocess fallback on failure or ZB77_SUBPROCESS=1.
-        let forceSubprocess = ProcessInfo.processInfo.environment["ZB77_SUBPROCESS"] != nil
-        if !forceSubprocess, let se = try? StaticEncoder(bitrate: bitrate) {
+        if !Self.forceSubprocess, let se = try? StaticEncoder(bitrate: bitrate) {
             staticEnc = se
             staticMode = true
         } else {
-            if !forceSubprocess {
+            if !Self.forceSubprocess {
                 NSLog("0B77: static encoder unavailable, falling back to ffmpeg child")
             }
             let enc = EncoderProcess(bitrate: bitrate)
@@ -103,15 +149,13 @@ final class AudioBridge: @unchecked Sendable {
         }
         lock.lock()
         _running = true
-        _buf.removeAll(); _cur = nil; _pos = 0; _playing = false
-        _drops = 0; _underruns = 0; _inPeak = 0
+        _playing = false; _drops = 0; _underruns = 0; _inPeak = 0; _failure = nil
+        qHead = 0; qCount = 0; curValid = false; curPos = 0
+        inWrite = 0; inRead = 0
         lock.unlock()
-        inCond.lock(); _inQueue.removeAll(); inCond.unlock()
-        pending.removeAll()
 
-        inFormat = Self.streamFormat(of: inDevice, scope: kAudioDevicePropertyScopeInput)
-        outFormat = Self.streamFormat(of: outDevice, scope: kAudioDevicePropertyScopeOutput)
-        outChannels = max(2, Int(outFormat.mChannelsPerFrame))
+        inFormats = Self.streamFormats(of: inDevice, scope: kAudioDevicePropertyScopeInput)
+        outFormats = Self.streamFormats(of: outDevice, scope: kAudioDevicePropertyScopeOutput)
 
         // Warn when devices aren't at 48 kHz (user fixes in Audio MIDI Setup, same as before).
         let inRate = DeviceManager.nominalSampleRate(inDevice)
@@ -122,23 +166,35 @@ final class AudioBridge: @unchecked Sendable {
         if outRate != 0, abs(outRate - Self.sampleRate) > 1 {
             NSLog("0B77: output device at %.0f Hz, want 48000 (set in Audio MIDI Setup)", outRate)
         }
-
-        // Pump threads (static path encodes inline; subprocess path pipes).
-        if staticMode {
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in self?.staticWriterLoop() }
-        } else {
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in self?.writerLoop() }
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in self?.readerLoop() }
+        for f in outFormats where !Self.isFloat(f) && f.mBitsPerChannel != 16 {
+            NSLog("0B77: output stream %u-bit int; bit-exact SPDIF wants float or s16 — check Audio MIDI Setup",
+                  f.mBitsPerChannel)
         }
 
-        // Input proc: convert device frames -> interleaved 6ch s16le -> queue for ffmpeg.
+        // Pump thread (static path encodes inline; subprocess path pipes,
+        // plus an unjoined reader that ends at ffmpeg EOF).
+        let group = pumps
+        if let se = staticEnc {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.staticPumpLoop(se)
+                group.leave()
+            }
+        } else if let enc = encoder {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.writerLoop(enc)
+                group.leave()
+            }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in self?.readerLoop(enc) }
+        }
+
+        // nil queue: blocks run directly on the HAL IO thread (real-time).
         // NOTE: outIOProcID comes first in this API.
         var inID: AudioDeviceIOProcID?
-        var status = AudioDeviceCreateIOProcIDWithBlock(
-            &inID, inDevice, DispatchQueue.global(qos: .userInitiated),
-            { [weak self] _, inData, _, _, _ in
-                self?.handleInput(inData)
-            })
+        var status = AudioDeviceCreateIOProcIDWithBlock(&inID, inDevice, nil) { [weak self] _, inData, _, _, _ in
+            self?.handleInput(inData)
+        }
         guard status == noErr, let inID else {
             stop()
             throw NSError(domain: "0B77", code: 2,
@@ -146,13 +202,10 @@ final class AudioBridge: @unchecked Sendable {
         }
         inProcID = inID
 
-        // Output proc: consume IEC frames -> device channels.
         var outID: AudioDeviceIOProcID?
-        status = AudioDeviceCreateIOProcIDWithBlock(
-            &outID, outDevice, DispatchQueue.global(qos: .userInitiated),
-            { [weak self] _, _, _, outData, _ in
-                self?.handleOutput(outData)
-            })
+        status = AudioDeviceCreateIOProcIDWithBlock(&outID, outDevice, nil) { [weak self] _, _, _, outData, _ in
+            self?.handleOutput(outData)
+        }
         guard status == noErr, let outID else {
             stop()
             throw NSError(domain: "0B77", code: 3,
@@ -176,7 +229,7 @@ final class AudioBridge: @unchecked Sendable {
 
     func stop() {
         lock.lock(); _running = false; lock.unlock()
-        inCond.lock(); inCond.broadcast(); inCond.unlock()
+        inSignal.signal()
         if let inProcID {
             AudioDeviceStop(inDevice, inProcID)
             AudioDeviceDestroyIOProcID(inDevice, inProcID)
@@ -187,9 +240,13 @@ final class AudioBridge: @unchecked Sendable {
             AudioDeviceDestroyIOProcID(outDevice, outProcID)
             self.outProcID = nil
         }
+        // Join the pump before tearing the encoder down. On a timeout leak
+        // the encoder rather than close it under a running encode.
+        let joined = pumps.wait(timeout: .now() + 2) == .success
+        if !joined { NSLog("0B77: pump thread did not stop in time") }
         encoder?.stop()
         encoder = nil
-        staticEnc?.close()
+        if joined { staticEnc?.close() }
         staticEnc = nil
     }
 
@@ -200,220 +257,244 @@ final class AudioBridge: @unchecked Sendable {
         return _running
     }
 
-    private func writerLoop() {
-        while isRunning() {
-            inCond.lock()
-            while _inQueue.isEmpty, isRunningUnsafeForCond() {
-                inCond.wait(until: Date(timeIntervalSinceNow: 0.2))
+    /// Copies up to `max` queued input samples (whole 6ch frames) into `dst`.
+    /// `exact` = all-or-nothing. Returns the sample count taken.
+    private func takeInput(_ dst: UnsafeMutablePointer<Int16>, max: Int, exact: Bool) -> Int {
+        lock.lock(); let avail = inWrite - inRead; let r = inRead; lock.unlock()
+        if exact, avail < max { return 0 }
+        let n = Swift.min(avail, max)
+        for k in 0..<n { dst[k] = inRing[(r + k) % Self.inRingSamples] }
+        lock.lock(); inRead += n; lock.unlock()
+        return n
+    }
+
+    private func pushFrame(_ frame: Data) {
+        guard frame.count == Self.frameBytes else { return }
+        frame.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
+            lock.lock()
+            while qCount >= _prefill + 3 {
+                qHead = (qHead + 1) % Self.slotCount
+                qCount -= 1
+                _drops += 1
             }
-            let data: Data? = _inQueue.isEmpty ? nil : _inQueue.removeFirst()
-            inCond.unlock()
-            guard let data, let stdinHandle = encoder?.stdinHandle else { continue }
-            do { try stdinHandle.write(contentsOf: data) } catch { break }
+            let slot = (qHead + qCount) % Self.slotCount
+            memcpy(slots + slot * Self.frameBytes, src.baseAddress!, Self.frameBytes)
+            qCount += 1
+            lock.unlock()
+        }
+    }
+
+    private func writerLoop(_ enc: EncoderProcess) {
+        let chunk = 48000 * 6 / 10
+        var data = Data(count: chunk * 2)
+        while isRunning() {
+            _ = inSignal.wait(timeout: .now() + 0.2)
+            let n = data.withUnsafeMutableBytes { (p: UnsafeMutableRawBufferPointer) in
+                takeInput(p.bindMemory(to: Int16.self).baseAddress!, max: chunk, exact: false)
+            }
+            guard n > 0 else { continue }
+            do { try enc.stdinHandle.write(contentsOf: data.prefix(n * 2)) } catch { break }
         }
     }
 
     /// Static path: slice input into 1536-frame units, encode inline, queue
     /// complete IEC frames. No pipes, no reader thread.
-    private func staticWriterLoop() {
+    private func staticPumpLoop(_ se: StaticEncoder) {
+        let unitSamples = StaticEncoder.pcmBytes / 2
+        var unit = Data(count: StaticEncoder.pcmBytes)
         while isRunning() {
-            inCond.lock()
-            while _inQueue.isEmpty, isRunningUnsafeForCond() {
-                inCond.wait(until: Date(timeIntervalSinceNow: 0.2))
-            }
-            let data: Data? = _inQueue.isEmpty ? nil : _inQueue.removeFirst()
-            inCond.unlock()
-            guard let data, let se = staticEnc else { continue }
-            pending.append(data)
-            while pending.count >= StaticEncoder.pcmBytes {
-                let unit = pending.prefix(StaticEncoder.pcmBytes)
-                pending.removeFirst(StaticEncoder.pcmBytes)
+            _ = inSignal.wait(timeout: .now() + 0.2)
+            while isRunning() {
+                let n = unit.withUnsafeMutableBytes { (p: UnsafeMutableRawBufferPointer) in
+                    takeInput(p.bindMemory(to: Int16.self).baseAddress!, max: unitSamples, exact: true)
+                }
+                guard n == unitSamples else { break }
                 do {
-                    if let frame = try se.encode(Data(unit)) {
-                        lock.lock()
-                        _buf.append(frame)
-                        while _buf.count > maxBuf {
-                            _buf.removeFirst()
-                            _drops += 1
-                        }
-                        lock.unlock()
-                    }
+                    if let frame = try se.encode(unit) { pushFrame(frame) }
                 } catch {
                     NSLog("0B77: static encode failed: %@", error.localizedDescription as NSString)
+                    lock.lock(); _failure = error.localizedDescription; lock.unlock()
                     return
                 }
             }
         }
     }
 
-    /// Called with inCond already locked.
-    private func isRunningUnsafeForCond() -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        return _running
-    }
-
-    private func readerLoop() {
+    private func readerLoop(_ enc: EncoderProcess) {
         while isRunning() {
-            guard let stdoutHandle = encoder?.stdoutHandle else { break }
-            let data = stdoutHandle.readData(ofLength: Self.frameBytes)
+            let data = enc.stdoutHandle.readData(ofLength: Self.frameBytes)
             if data.count < Self.frameBytes { break }  // ffmpeg exited
-            lock.lock()
-            _buf.append(data)
-            while _buf.count > maxBuf {
-                _buf.removeFirst()
-                _drops += 1
-            }
-            lock.unlock()
+            pushFrame(data)
         }
     }
 
-    // MARK: - IOProcs
+    // MARK: - IOProcs (HAL IO thread: no allocation, no blocking)
 
-    private func handleInput(_ ablPtr: UnsafePointer<AudioBufferList>) {
-        let s16 = convertInputToS16LE(ablPtr)
-        guard !s16.isEmpty else { return }
-        // Input peak meter (also doubles as a capture-health signal).
+    private func handleInput(_ inData: UnsafePointer<AudioBufferList>) {
+        let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inData))
+        let off = firstInChannel - 1
+        // Frame count: smallest buffer among the 6 captured channels.
+        var frames = Int.max
+        for ch in 0..<6 {
+            if let loc = locate(off + ch, abl, inFormats), loc.frames < frames { frames = loc.frames }
+        }
+        guard frames != Int.max, frames > 0 else { return }
+
+        let n = frames * 6
+        lock.lock(); let w = inWrite; let space = Self.inRingSamples - (inWrite - inRead); lock.unlock()
+        guard n <= space else { return }  // pump stalled: drop this block
+
         var peak: Float = 0
-        s16.withUnsafeBytes { (p: UnsafeRawBufferPointer) in
-            let s = p.bindMemory(to: Int16.self)
-            for i in 0..<s.count {
-                let a = abs(Float(Int(s[i]))) / 32768.0
+        for ch in 0..<6 {
+            let loc = locate(off + ch, abl, inFormats)
+            for i in 0..<frames {
+                var v: Int16 = 0
+                if let loc, let d = abl[loc.buf].mData {
+                    v = Self.sampleAsS16(from: d, index: i * loc.stride + loc.sub,
+                                         bytesPerSample: loc.bytesPerSample, isFloat: loc.isFloat)
+                }
+                let a = abs(Float(v)) / 32768.0
                 if a > peak { peak = a }
+                inRing[(w + i * 6 + ch) % Self.inRingSamples] = v
             }
         }
         lock.lock()
+        inWrite += n
         if peak > _inPeak { _inPeak = peak }
         lock.unlock()
-        inCond.lock()
-        _inQueue.append(s16)
-        if _inQueue.count > 200 { _inQueue.removeFirst() }  // ffmpeg stalled
-        inCond.signal()
-        inCond.unlock()
+        inSignal.signal()
     }
 
-    private func handleOutput(_ ablPtr: UnsafeMutablePointer<AudioBufferList>) {
-        // How many output frames? Derive from first buffer.
-        let list = UnsafeMutableRawPointer(ablPtr).assumingMemoryBound(to: AudioBufferList.self)
-        let nBufs = Int(list.pointee.mNumberBuffers)
-        guard nBufs > 0 else { return }
-        let bufs = UnsafeMutableRawPointer(ablPtr)
-            .advanced(by: MemoryLayout<AudioBufferList>.offset(of: \.mBuffers)!)
-            .assumingMemoryBound(to: AudioBuffer.self)
-
-        let fmt = outFormat
-        let bytesPerSample = max(1, Int(fmt.mBitsPerChannel) / 8)
-        let firstSize = Int(bufs[0].mDataByteSize)
-        let frames: Int
-        if fmt.mFormatFlags & kLinearPCMFormatFlagIsNonInterleaved != 0 {
-            frames = firstSize / bytesPerSample
-        } else {
-            let chans = max(1, Int(fmt.mChannelsPerFrame))
-            frames = firstSize / (bytesPerSample * chans)
+    private func handleOutput(_ outData: UnsafeMutablePointer<AudioBufferList>) {
+        let abl = UnsafeMutableAudioBufferListPointer(outData)
+        // Shared device: only our pair carries data, every other channel silent.
+        for b in abl {
+            if let d = b.mData { memset(d, 0, Int(b.mDataByteSize)) }
         }
+        let col = firstChannel - 1
+        guard let left = locate(col, abl, outFormats) else { return }  // layout changed: silence
+        let right = locate(col + 1, abl, outFormats)
+        let frames = min(left.frames, Self.maxIOFrames)
         guard frames > 0 else { return }
 
         // Pull `frames` stereo s16 samples from the frame queue (zero-fill on underrun).
         let need = frames * 4
-        var out = Data()
-        out.reserveCapacity(need)
+        let dst = UnsafeMutableRawPointer(outScratch)
+        var got = 0
         lock.lock()
-        if !_playing, _buf.count >= prefill { _playing = true }
-        while _playing, out.count < need {
-            if _cur == nil || _pos >= (_cur?.count ?? 0) {
-                if !_buf.isEmpty {
-                    _cur = _buf.removeFirst(); _pos = 0
+        if !_playing, qCount >= _prefill { _playing = true }
+        while _playing, got < need {
+            if !curValid || curPos >= Self.frameBytes {
+                if qCount > 0 {
+                    memcpy(curFrame, slots + qHead * Self.frameBytes, Self.frameBytes)
+                    qHead = (qHead + 1) % Self.slotCount
+                    qCount -= 1
+                    curValid = true; curPos = 0
                 } else {
-                    _playing = false; _cur = nil; _underruns += 1
+                    _playing = false; curValid = false; _underruns += 1
                     break
                 }
             }
-            if let cur = _cur {
-                let n = min(need - out.count, cur.count - _pos)
-                out.append(cur[_pos..<_pos + n])
-                _pos += n
-            }
+            let n = min(need - got, Self.frameBytes - curPos)
+            memcpy(dst + got, curFrame + curPos, n)
+            got += n; curPos += n
         }
         lock.unlock()
-        if out.count < need { out.append(Data(count: need - out.count)) }
+        if got < need { memset(dst + got, 0, need - got) }
 
-        writeStereoS16ToDevice(out, frames: frames, bufs: bufs, nBufs: nBufs, format: fmt)
+        writeSide(0, to: left, abl, frames: frames)
+        if let right { writeSide(1, to: right, abl, frames: frames) }
+    }
+
+    /// Staged stereo side (0 = L, 1 = R) -> its device channel.
+    private func writeSide(_ side: Int, to loc: ChannelLoc,
+                           _ abl: UnsafeMutableAudioBufferListPointer, frames: Int) {
+        guard let d = abl[loc.buf].mData else { return }
+        for i in 0..<min(frames, loc.frames) {
+            let v = Int16(littleEndian: outScratch[i * 2 + side])
+            Self.writeS16AsDeviceSample(v, to: d, index: i * loc.stride + loc.sub,
+                                        bytesPerSample: loc.bytesPerSample, isFloat: loc.isFloat)
+        }
     }
 
     // MARK: - format helpers
 
-    private static func streamFormat(of device: AudioDeviceID,
-                                     scope: AudioObjectPropertyScope) -> AudioStreamBasicDescription {
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyStreamFormat,
-            mScope: scope,
-            mElement: kAudioObjectPropertyElementMain)
-        var fmt = AudioStreamBasicDescription()
-        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
-        let status = AudioObjectGetPropertyData(device, &addr, 0, nil, &size, &fmt)
-        if status != noErr {
-            // Sane default: 48 kHz float32 non-interleaved stereo.
-            fmt = AudioStreamBasicDescription(
-                mSampleRate: 48000, mFormatID: kAudioFormatLinearPCM,
-                mFormatFlags: kLinearPCMFormatFlagIsFloat | kLinearPCMFormatFlagIsPacked
-                    | kLinearPCMFormatFlagIsNonInterleaved,
-                mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4,
-                mChannelsPerFrame: 2, mBitsPerChannel: 32, mReserved: 0)
-        }
-        return fmt
+    /// Where a 0-based device channel lives in this callback's buffers. Uses
+    /// each buffer's own channel count, so one interleaved stream, mono
+    /// non-interleaved buffers and multi-stream devices all map correctly.
+    private struct ChannelLoc {
+        let buf: Int, sub: Int, stride: Int, frames: Int
+        let bytesPerSample: Int, isFloat: Bool
     }
 
-    /// Device frames -> interleaved 6ch s16le for ffmpeg stdin.
-    private func convertInputToS16LE(_ ablPtr: UnsafePointer<AudioBufferList>) -> Data {
-        let fmt = inFormat
-        let isFloat = fmt.mFormatFlags & kLinearPCMFormatFlagIsFloat != 0
-            || fmt.mFormatID == kAudioFormatLinearPCM && fmt.mBitsPerChannel == 32
-            && fmt.mFormatFlags & kLinearPCMFormatFlagIsSignedInteger == 0
-        let isNonInterleaved = fmt.mFormatFlags & kLinearPCMFormatFlagIsNonInterleaved != 0
-        let list = UnsafeRawPointer(ablPtr).assumingMemoryBound(to: AudioBufferList.self)
-        let nBufs = Int(list.pointee.mNumberBuffers)
-        let bufs = UnsafeRawPointer(ablPtr)
-            .advanced(by: MemoryLayout<AudioBufferList>.offset(of: \.mBuffers)!)
-            .assumingMemoryBound(to: AudioBuffer.self)
-        guard nBufs > 0, let firstData = bufs[0].mData else { return Data() }
-        let bytesPerSample = max(1, Int(fmt.mBitsPerChannel) / 8)
-        let frames: Int
-        if isNonInterleaved {
-            frames = Int(bufs[0].mDataByteSize) / bytesPerSample
-        } else {
-            let chans = max(1, Int(fmt.mChannelsPerFrame))
-            frames = Int(bufs[0].mDataByteSize) / (bytesPerSample * chans)
+    private func locate(_ channel: Int, _ abl: UnsafeMutableAudioBufferListPointer,
+                        _ formats: [AudioStreamBasicDescription]) -> ChannelLoc? {
+        var base = 0
+        for b in 0..<abl.count {
+            let fmt = b < formats.count ? formats[b] : (formats.last ?? Self.fallbackFormat)
+            var n = Int(abl[b].mNumberChannels)
+            if n == 0 { n = max(1, Int(fmt.mChannelsPerFrame)) }
+            if channel < base + n {
+                let bps = max(1, Int(fmt.mBitsPerChannel) / 8)
+                return ChannelLoc(buf: b, sub: channel - base, stride: n,
+                                  frames: Int(abl[b].mDataByteSize) / (bps * n),
+                                  bytesPerSample: bps, isFloat: Self.isFloat(fmt))
+            }
+            base += n
         }
-        guard frames > 0 else { return Data() }
+        return nil
+    }
 
-        var out = Data(count: frames * 6 * 2)
-        let off = max(0, firstInChannel - 1) // capture bank offset
-        out.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
-            let s = dst.bindMemory(to: Int16.self).baseAddress!
-            for i in 0..<frames {
-                for ch in 0..<6 {
-                    var v: Int16 = 0
-                    if isNonInterleaved {
-                        if off + ch < nBufs, let d = bufs[off + ch].mData {
-                            v = sampleAsS16(from: d, frame: i, bytesPerSample: bytesPerSample, isFloat: isFloat)
-                        }
+    /// Sane default: 48 kHz float32 interleaved stereo.
+    private static let fallbackFormat = AudioStreamBasicDescription(
+        mSampleRate: 48000, mFormatID: kAudioFormatLinearPCM,
+        mFormatFlags: kLinearPCMFormatFlagIsFloat | kLinearPCMFormatFlagIsPacked,
+        mBytesPerPacket: 8, mFramesPerPacket: 1, mBytesPerFrame: 8,
+        mChannelsPerFrame: 2, mBitsPerChannel: 32, mReserved: 0)
+
+    private static func isFloat(_ f: AudioStreamBasicDescription) -> Bool {
+        f.mFormatFlags & kLinearPCMFormatFlagIsFloat != 0
+            || (f.mBitsPerChannel == 32 && f.mFormatFlags & kLinearPCMFormatFlagIsSignedInteger == 0)
+    }
+
+    /// IOProc buffer formats, one per stream (= one per AudioBuffer).
+    private static func streamFormats(of device: AudioDeviceID,
+                                      scope: AudioObjectPropertyScope) -> [AudioStreamBasicDescription] {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreams, mScope: scope,
+            mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        var formats: [AudioStreamBasicDescription] = []
+        if AudioObjectGetPropertyDataSize(device, &addr, 0, nil, &size) == noErr, size > 0 {
+            var streams = [AudioStreamID](repeating: 0, count: Int(size) / MemoryLayout<AudioStreamID>.size)
+            if AudioObjectGetPropertyData(device, &addr, 0, nil, &size, &streams) == noErr {
+                for s in streams {
+                    var faddr = AudioObjectPropertyAddress(
+                        mSelector: kAudioStreamPropertyVirtualFormat,
+                        mScope: kAudioObjectPropertyScopeGlobal,
+                        mElement: kAudioObjectPropertyElementMain)
+                    var fmt = AudioStreamBasicDescription()
+                    var fsize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+                    if AudioObjectGetPropertyData(s, &faddr, 0, nil, &fsize, &fmt) == noErr {
+                        formats.append(fmt)
                     } else {
-                        let chans = max(6, Int(fmt.mChannelsPerFrame))
-                        v = sampleAsS16(from: firstData, frame: i * chans + off + ch,
-                                        bytesPerSample: bytesPerSample, isFloat: isFloat)
+                        formats.append(fallbackFormat)
                     }
-                    s[i * 6 + ch] = v.littleEndian
                 }
             }
         }
-        return out
+        return formats.isEmpty ? [fallbackFormat] : formats
     }
 
-    private func sampleAsS16(from base: UnsafeMutableRawPointer, frame: Int,
-                             bytesPerSample: Int, isFloat: Bool) -> Int16 {
-        let p = base.advanced(by: frame * bytesPerSample)
+    private static func sampleAsS16(from base: UnsafeMutableRawPointer, index: Int,
+                                    bytesPerSample: Int, isFloat: Bool) -> Int16 {
+        let p = base.advanced(by: index * bytesPerSample)
         if isFloat, bytesPerSample == 4 {
+            // Same 1/32768 scale the encoder divides by, rounded: float
+            // carrying s16 content round-trips exactly.
             let f = p.load(as: Float.self)
-            return Int16(max(-1, min(1, f)) * 32767)
+            guard !f.isNaN else { return 0 }
+            return Int16(clamping: Int((f * 32768).rounded()))
         } else if bytesPerSample == 2 {
             return Int16(littleEndian: p.load(as: Int16.self))
         } else if bytesPerSample == 4 {
@@ -422,63 +503,9 @@ final class AudioBridge: @unchecked Sendable {
         return 0
     }
 
-    /// Stereo s16 IEC frames -> device buffers; target channels col/col+1, rest silence.
-    private func writeStereoS16ToDevice(_ stereo: Data, frames: Int,
-                                       bufs: UnsafeMutablePointer<AudioBuffer>,
-                                       nBufs: Int, format fmt: AudioStreamBasicDescription) {
-        let col = max(0, firstChannel - 1)
-        let isFloat = fmt.mFormatFlags & kLinearPCMFormatFlagIsFloat != 0
-            || (fmt.mBitsPerChannel == 32 && fmt.mFormatFlags & kLinearPCMFormatFlagIsSignedInteger == 0)
-        let isNonInterleaved = fmt.mFormatFlags & kLinearPCMFormatFlagIsNonInterleaved != 0
-        let bytesPerSample = max(1, Int(fmt.mBitsPerChannel) / 8)
-
-        stereo.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
-            let s = src.bindMemory(to: Int16.self).baseAddress!
-            if isNonInterleaved {
-                // One buffer per channel (typical HAL float32). Silence all, then fill col/col+1.
-                for b in 0..<nBufs {
-                    guard let d = bufs[b].mData else { continue }
-                    memset(d, 0, Int(bufs[b].mDataByteSize))
-                }
-                for i in 0..<frames {
-                    let l = Int16(littleEndian: s[i * 2])
-                    let r = Int16(littleEndian: s[i * 2 + 1])
-                    if col < nBufs, let d = bufs[col].mData {
-                        writeS16AsDeviceSample(l, to: d, frame: i,
-                                               bytesPerSample: bytesPerSample, isFloat: isFloat)
-                    }
-                    if col + 1 < nBufs, let d = bufs[col + 1].mData {
-                        writeS16AsDeviceSample(r, to: d, frame: i,
-                                               bytesPerSample: bytesPerSample, isFloat: isFloat)
-                    }
-                }
-            } else {
-                // Interleaved: Nch frame, zero all, place pair at col/col+1.
-                let chans = max(2, Int(fmt.mChannelsPerFrame))
-                guard let d = bufs[0].mData else { return }
-                memset(d, 0, Int(bufs[0].mDataByteSize))
-                for i in 0..<frames {
-                    let l = Int16(littleEndian: s[i * 2])
-                    let r = Int16(littleEndian: s[i * 2 + 1])
-                    writeS16AsDeviceSample(l, to: d, frame: i * chans + col,
-                                           bytesPerSample: bytesPerSample, isFloat: isFloat)
-                    if col + 1 < chans {
-                        writeS16AsDeviceSample(r, to: d, frame: i * chans + col + 1,
-                                               bytesPerSample: bytesPerSample, isFloat: isFloat)
-                    }
-                }
-            }
-        }
-        if !warnedFormat, !isFloat, bytesPerSample != 2 {
-            warnedFormat = true
-            NSLog("0B77: output format %u-bit (float=%d); bit-exact SPDIF wants s16 — check Audio MIDI Setup",
-                  fmt.mBitsPerChannel, isFloat)
-        }
-    }
-
-    private func writeS16AsDeviceSample(_ v: Int16, to base: UnsafeMutableRawPointer,
-                                        frame: Int, bytesPerSample: Int, isFloat: Bool) {
-        let p = base.advanced(by: frame * bytesPerSample)
+    private static func writeS16AsDeviceSample(_ v: Int16, to base: UnsafeMutableRawPointer,
+                                               index: Int, bytesPerSample: Int, isFloat: Bool) {
+        let p = base.advanced(by: index * bytesPerSample)
         if isFloat, bytesPerSample == 4 {
             p.storeBytes(of: Float(v) / 32768.0, as: Float.self)
         } else if bytesPerSample == 2 {

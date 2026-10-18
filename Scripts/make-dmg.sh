@@ -62,4 +62,4 @@ hdiutil detach "$MNT" >/dev/null
 hdiutil convert "$RW" -format UDZO -o "$DMG" >/dev/null
 rm -f "$RW"
 rm -rf "$STAGE"
-echo "Wrote $DMG — upload it to the v$VER GitHub Release; receivers need 'brew install ffmpeg'; drag to /Applications, then Right-click > Open once."
+echo "Wrote $DMG — upload it to the v$VER GitHub Release; drag to /Applications, then Right-click > Open once."

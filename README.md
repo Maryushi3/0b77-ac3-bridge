@@ -13,7 +13,8 @@ on the fly, and puts the result on a chosen stereo pair of your output device.
 - macOS 14+, Apple Silicon
 - [BlackHole 16ch](https://github.com/ExistentialAudio/BlackHole) —
   `brew install blackhole-16ch`
-- ffmpeg — `brew install ffmpeg`
+- ffmpeg is **not** needed: the AC-3 encoder is built in. (`brew install ffmpeg`
+  only if you force the old subprocess engine with `ZB77_SUBPROCESS=1`.)
 - Microphone permission for 0B77 (System Settings → Privacy & Security →
   Microphone). macOS demands it for *any* audio capture, even virtual cables.
   The app asks on first Start.
@@ -45,25 +46,81 @@ Made by Mary, with help of Meta Spark 1.3.
 
 Pick input (your 6ch virtual device), output, and the channel pair carrying
 the S/PDIF feed (e.g. 9–10 on an 18i20 whose mixer routes them to S/PDIF),
-then start. Starting routes the system output to the bridge input automatically
-(previous output restored on stop). The menu icon shows a dim dot grid when
-idle and a lit cyan grid while streaming; the popover reports buffer fill,
-dropouts, and input level.
+then start. The device lists refresh every time you open the menu, so
+hot-plugged devices just show up. Starting routes the system output to the
+bridge input automatically; stopping or quitting puts the previous output
+back (unless you picked another one in the meantime). The menu icon shows a
+dim dot grid when idle and a lit cyan grid while streaming; the Status
+submenu reports buffer fill, dropouts, and input level.
+
+Devices with several streams (aggregate devices, some USB interfaces) work
+too: channel numbers count across all streams, in the order Audio MIDI Setup
+lists them.
+
 Safety rules the app enforces:
 
 - Input and output can't be the same device.
 - Channels 1–2 (your speakers) need a two-step confirm — encoded AC-3 there
-  is full-scale noise.
-- Unplugging a device or flipping a sample rate stops the bridge immediately;
-  refresh, verify channels, start again.
+  is full-scale noise. The confirm expires after 15 s or when you change the
+  output pair.
+- Unplugging a device, flipping a sample rate or changing a device's channel
+  layout stops the bridge immediately; verify devices and channels, start
+  again.
 - The output device stays shared with the system: nothing else gets muted or
   reconfigured. Keeping other apps off your S/PDIF pair is on you.
 
+## Focusrite mixer guard
+
+With a Focusrite interface as the output (Scarlett 2nd/3rd Gen and others
+that use **Focusrite Control**, not Focusrite Control 2), 0B77 reads the
+mixer live from Focusrite Control and refuses to stream unless the S/PDIF
+output carries your output pair and nothing else:
+
+- S/PDIF L/R fed straight from Playback *n*/*n+1*, **or** from one stereo mix
+  in which the only audible input is the stereo input Playback *n*–*n+1* at
+  0 dB, centred.
+- Every other input in that mix muted (a fader at −∞ or a solo on the pair
+  counts as silent), no talkback into the mix or onto S/PDIF, S/PDIF output
+  not muted, digital mode S/PDIF (not Dual ADAT), clock locked at 48 kHz.
+
+Start is blocked with a list of what's wrong (also shown in the Status
+submenu). While streaming, any mixer change that breaks a rule stops the
+AC-3 stream immediately — e.g. unmuting Playback 1–2 in the S/PDIF mix to go
+back to stereo/upmix on the receiver. It fails closed: if Focusrite Control
+isn't running or its state can't be read, there's no stream.
+
+0B77 only reads; it never changes the mixer. It shows up in Focusrite
+Control under Remote Devices as "0B77"; approving it isn't needed.
+
 ## No sound?
 
+- Start refused with "Focusrite mixer check failed" → fix what the list
+  says in Focusrite Control (typically: mute everything but your pair in the
+  mix that feeds S/PDIF), then Start again.
 - Status reports silent input (`in silent`) → nothing is being captured. Grant the
   microphone permission and play something into BlackHole.
 - Receiver doesn't lock onto the stream → both devices must actually run at
   48 kHz (check Audio MIDI Setup, not just the app's warnings).
 - Bridge stopped with an "audio device changed" message → replug or
-  sample-rate flip; verify channels and start again.
+  sample-rate flip; verify devices and channels and start again.
+- System output stuck on BlackHole → 0B77 was force-killed (`kill -9`, a
+  crash) and couldn't switch it back. Launching 0B77 again restores it; or
+  pick your output in System Settings → Sound.
+
+## Setup the app can't do for you
+
+- **Bit-exact pair.** The S/PDIF pair must reach the receiver untouched:
+  device volume 100% (Audio MIDI Setup), no other app playing to those
+  channels, and on interfaces with a mixer (e.g. Focusrite Control) route
+  the playback pair straight to the S/PDIF output, not through a mix bus with
+  gain or effects. Anything that changes a sample turns AC-3 into noise.
+- **Two clocks.** BlackHole and your DAC each run on their own clock, so they
+  drift apart by a sample or two every second. The bridge absorbs it by dropping or
+  repeating a whole frame now and then (the `dropped` / `underruns`
+  counters), which can show up as a brief receiver re-lock every several
+  minutes. Expected, not a fault.
+
+## License
+
+MIT (see `LICENSE`). The built-in AC-3 encoder is FFmpeg, statically linked
+under LGPL-2.1 — see `THIRD_PARTY_NOTICES.md`.

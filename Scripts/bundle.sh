@@ -1,6 +1,6 @@
 #!/bin/sh
-# Build 0B77.app (menu-bar, LSUIElement) from SwiftPM output. Homebrew ffmpeg
-# stays a runtime dependency (see FFmpegLocator).
+# Build 0B77.app (menu-bar, LSUIElement) from SwiftPM output. The AC-3
+# encoder is linked in; Homebrew ffmpeg is only the ZB77_SUBPROCESS fallback.
 # Usage: Scripts/bundle.sh [configuration]  (default: release)
 set -eu
 cd "$(dirname "$0")/.."
@@ -51,6 +51,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
+# Licenses: ours + the LGPL notice for the statically linked FFmpeg.
+cp LICENSE THIRD_PARTY_NOTICES.md ThirdParty/COPYING.LGPLv2.1 "$APP/Contents/Resources/"
+
 # Icon: .iconset from the committed master, then .icns into Resources.
 MASTER="Assets/0B77-master.png"
 if [ -f "$MASTER" ] && command -v iconutil >/dev/null 2>&1; then
@@ -67,13 +70,10 @@ else
   echo "WARNING: no icon master or iconutil — app ships without icon."
 fi
 
-# ffmpeg sidecar: NOT bundled — receivers `brew install ffmpeg`.
-# The app looks up ffmpeg at runtime (bundled path skipped, then
-# /opt/homebrew/bin, /usr/local/bin, PATH). Fail-fast with install hint.
+# ffmpeg: NOT bundled and not needed by default. Only the ZB77_SUBPROCESS=1
+# fallback looks it up at runtime (/opt/homebrew/bin, /usr/local/bin, PATH).
 if command -v ffmpeg >/dev/null 2>&1; then
-  echo "ffmpeg found: $(command -v ffmpeg) (runtime dependency, not bundled)"
-else
-  echo "WARNING: no ffmpeg installed — 'brew install ffmpeg' before running."
+  echo "ffmpeg found: $(command -v ffmpeg) (optional subprocess fallback)"
 fi
 
 # Ad-hoc sign so it launches on other Macs without a re-sign step (still needs Right-click > Open).

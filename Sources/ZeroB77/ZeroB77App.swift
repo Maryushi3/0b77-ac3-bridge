@@ -9,6 +9,8 @@ import Foundation
 @main
 enum ZeroB77App {
     static func main() {
+        // A dead ffmpeg child must surface as a write error, not kill us.
+        signal(SIGPIPE, SIG_IGN)
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
@@ -26,9 +28,14 @@ final class BridgeController: ObservableObject {
     @Published var inputDevices: [AudioDeviceInfo] = []
     @Published var outputDevices: [AudioDeviceInfo] = []
     @Published var selectedInputID: AudioDeviceID?
-    @Published var selectedOutputID: AudioDeviceID?
-    /// Two-step arm: starting on ch 1-2 (speakers) needs a second press.
+    @Published var selectedOutputID: AudioDeviceID? {
+        didSet { syncFocusriteLink() }
+    }
+    /// Two-step arm: starting on ch 1-2 (speakers) needs a second press
+    /// within `speakerConfirmWindow`; it disarms itself after that.
     @Published var speakerConfirmPending = false
+    private static let speakerConfirmWindow: Duration = .seconds(15)
+    private var speakerConfirmToken = 0
     /// Frozen at Start for the running summary line.
     @Published var runSummary = ""
     /// Mirrors BridgeSettings.usePolish (synced by the menu); drives all controller strings.
@@ -51,18 +58,36 @@ final class BridgeController: ObservableObject {
 
     private var bridge: AudioBridge?
     private var timer: Timer?
-    // Previous system default output, restored on stop (nil = already Ours).
-    private var savedDefaultOutputID: AudioDeviceID?
-    // Watchdog: device set + sample rates captured at Start; tick() stops on change.
+    /// Start in flight (awaiting mic permission): further toggles are ignored.
+    private var starting = false
+    // System output auto-switch, persisted by UID so a crash or kill is
+    // undone at the next launch: what to restore, and what we switched to.
+    private static let restoreOutputKey = "restoreOutputUID"
+    private static let switchedOutputKey = "switchedOutputUID"
+    // Watchdog: device set, rates and channel counts captured at Start;
+    // HAL listeners (DeviceWatch) trigger checkDevices(), which stops on change.
+    private var watch: DeviceWatch?
     private var watchInID: AudioDeviceID?
     private var watchOutID: AudioDeviceID?
     private var watchInRate: Double = 0
     private var watchOutRate: Double = 0
+    private var watchInChannels = 0
+    private var watchOutChannels = 0
+    // Focusrite mixer guard: with a Focusrite interface as output, Start and
+    // streaming require FocusriteGuard to pass on live state read from
+    // Focusrite Control. Fail closed: no verified state, no stream.
+    private var focusriteLink: FocusriteLink?
+    private var focusriteSnap = FocusriteLink.Snapshot()
+    /// Output + pair being streamed under the guard.
+    private var guardedOutput: (dev: AudioDeviceInfo, pair: Int)?
 
     init() {
         refreshDevices()
+        // Leftover from a run that never reached stop() (crash, SIGKILL).
+        restoreDefaultOutput()
         // Clean shutdown: stop HAL IOProcs + ffmpeg child before the app exits,
         // otherwise the child keeps running and the device stays claimed.
+        // SIGTERM/SIGINT/SIGHUP are routed here too (see AppDelegate).
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -112,7 +137,8 @@ final class BridgeController: ObservableObject {
     func preflightWarnings() -> [String] {
         let t = T(pl: uiPolish)
         var w: [String] = []
-        if FFmpegLocator.find() == nil {
+        let needsFFmpeg = AudioBridge.forceSubprocess || !StaticEncoder.isAvailable
+        if needsFFmpeg, FFmpegLocator.find() == nil {
             w.append(t.ffmpegMissing)
         }
         if let inID = selectedInputID {
@@ -130,11 +156,25 @@ final class BridgeController: ObservableObject {
         return w
     }
 
+    /// Re-enumerate; a selection whose ID vanished follows its device UID
+    /// (replugs hand out new IDs) or clears if the device is gone.
     func refreshDevices() {
-        inputDevices = DeviceManager.inputCandidates()
-        outputDevices = DeviceManager.outputCandidates()
-        NSLog("0B77: devices: %lu in-candidates, %lu out-candidates, running=%d",
-              inputDevices.count, outputDevices.count, isRunning ? 1 : 0)
+        let oldIn = inputDevices.first(where: { $0.id == selectedInputID })?.uid
+        let oldOut = outputDevices.first(where: { $0.id == selectedOutputID })?.uid
+        let ins = DeviceManager.inputCandidates()
+        let outs = DeviceManager.outputCandidates()
+        if ins.map(\.uid) != inputDevices.map(\.uid) || outs.map(\.uid) != outputDevices.map(\.uid) {
+            NSLog("0B77: devices: %lu in-candidates, %lu out-candidates, running=%d",
+                  ins.count, outs.count, isRunning ? 1 : 0)
+        }
+        inputDevices = ins
+        outputDevices = outs
+        if let sel = selectedInputID, !ins.contains(where: { $0.id == sel }) {
+            selectedInputID = ins.first(where: { $0.uid == oldIn })?.id
+        }
+        if let sel = selectedOutputID, !outs.contains(where: { $0.id == sel }) {
+            selectedOutputID = outs.first(where: { $0.uid == oldOut })?.id
+        }
     }
 
     func restoreSelection(settings: BridgeSettings) {
@@ -159,7 +199,12 @@ final class BridgeController: ObservableObject {
             stop()
             return
         }
-        Task { await startFlow(settings: settings) }
+        guard !starting else { return }
+        starting = true
+        Task {
+            await startFlow(settings: settings)
+            starting = false
+        }
     }
 
     /// Mic permission (needed even for virtual inputs like BlackHole) is async — hence the split.
@@ -194,11 +239,33 @@ final class BridgeController: ObservableObject {
             fail(t.onlyInputChannels(inDev.inputChannels))
             return
         }
+        // Safeguard: Focusrite mixer must route only our pair to S/PDIF.
+        if var issues = focusriteIssues(output: outDev, pair: settings.firstChannel) {
+            // The link may still be connecting or loading state: give it a moment.
+            var waited = 0
+            while !issues.isEmpty, issues.allSatisfy(\.isTransient), waited < 30 {
+                try? await Task.sleep(for: .milliseconds(100))
+                waited += 1
+                issues = focusriteIssues(output: outDev, pair: settings.firstChannel) ?? []
+            }
+            if !issues.isEmpty {
+                fail(t.focusriteList(t.focusriteBlocked(settings.firstChannel), issues,
+                                     pair: settings.firstChannel))
+                return
+            }
+        }
         // Safeguard: 1-2 are the speakers on a shared device (e.g. 18i20) —
         // encoded AC-3 there is full-scale noise. Require a second press.
         if settings.firstChannel <= 2, !speakerConfirmPending {
             speakerConfirmPending = true
             lastError = t.speakerConfirm
+            speakerConfirmToken += 1
+            let token = speakerConfirmToken
+            Task { [weak self] in
+                try? await Task.sleep(for: Self.speakerConfirmWindow)
+                guard let self, self.speakerConfirmToken == token else { return }
+                self.disarmSpeakerConfirm()
+            }
             return
         }
         speakerConfirmPending = false
@@ -211,9 +278,10 @@ final class BridgeController: ObservableObject {
                 fail(t.couldNotStart(error.localizedDescription))
                 return
             }
-            savedDefaultOutputID = previousDefault
-        } else {
-            savedDefaultOutputID = nil
+            if let prev = previousDefault, let prevUID = DeviceManager.uid(of: prev) {
+                UserDefaults.standard.set(prevUID, forKey: Self.restoreOutputKey)
+                UserDefaults.standard.set(inDev.uid, forKey: Self.switchedOutputKey)
+            }
         }
         let b = AudioBridge(inDevice: inID, outDevice: outID,
                             firstChannel: settings.firstChannel,
@@ -234,6 +302,16 @@ final class BridgeController: ObservableObject {
         watchOutID = outID
         watchInRate = DeviceManager.nominalSampleRate(inID)
         watchOutRate = DeviceManager.nominalSampleRate(outID)
+        watchInChannels = inDev.inputChannels
+        watchOutChannels = outDev.outputChannels
+        watch = DeviceWatch(devices: [inID, outID]) { [weak self] in
+            MainActor.assumeIsolated { self?.checkDevices() }
+        }
+        if outDev.isFocusrite {
+            guardedOutput = (outDev, settings.firstChannel)
+            // Re-check: the mixer may have moved while we were starting.
+            focusriteUpdated(focusriteSnap)
+        }
         settings.inDeviceName = inDev.name
         settings.outDeviceName = outDev.name
     }
@@ -252,17 +330,87 @@ final class BridgeController: ObservableObject {
         statusLine = T(pl: uiPolish).stopped
         runSummary = ""
         speakerConfirmPending = false
+        watch?.invalidate()
+        watch = nil
+        guardedOutput = nil
         watchInID = nil
         watchOutID = nil
         restoreDefaultOutput()
     }
 
-    /// Give the system output back (best-effort; never fails a stop).
-    private func restoreDefaultOutput() {
-        if let saved = savedDefaultOutputID {
-            try? DeviceManager.setDefaultOutputDevice(saved)
-            savedDefaultOutputID = nil
+    // MARK: - Focusrite mixer guard
+
+    /// Keep the link to Focusrite Control up while a Focusrite output is selected.
+    private func syncFocusriteLink() {
+        let wanted = outputDevices.first(where: { $0.id == selectedOutputID })?.isFocusrite ?? false
+        if wanted, focusriteLink == nil {
+            let link = FocusriteLink { [weak self] snap in
+                MainActor.assumeIsolated { self?.focusriteUpdated(snap) }
+            }
+            focusriteLink = link
+            link.start()
+        } else if !wanted, guardedOutput == nil, let link = focusriteLink {
+            link.stop()
+            focusriteLink = nil
+            focusriteSnap = FocusriteLink.Snapshot()
         }
+    }
+
+    /// nil = not a Focusrite output (guard not applicable); [] = safe.
+    func focusriteIssues(output dev: AudioDeviceInfo, pair: Int) -> [FocusriteIssue]? {
+        guard dev.isFocusrite else { return nil }
+        guard focusriteSnap.connected else { return [.serverUnavailable] }
+        guard let d = focusriteSnap.devices.values.first(where: {
+            !$0.schema.serial.isEmpty && dev.uid.contains($0.schema.serial)
+        }) else { return [.deviceUnknown] }
+        guard d.ready else { return [.waiting] }
+        return FocusriteGuard.check(d.schema, values: d.values, pair: pair)
+    }
+
+    /// Live: any mixer change that breaks the guard stops the stream at once
+    /// (losing the link counts too).
+    private func focusriteUpdated(_ snap: FocusriteLink.Snapshot) {
+        focusriteSnap = snap
+        guard let g = guardedOutput, bridge != nil,
+              let issues = focusriteIssues(output: g.dev, pair: g.pair), !issues.isEmpty
+        else { return }
+        let t = T(pl: uiPolish)
+        NSLog("0B77: Focusrite guard tripped: %@", "\(issues)" as NSString)
+        stop()
+        statusLine = t.stoppedFocusrite
+        fail(t.focusriteList(t.focusriteStopped(g.pair), issues, pair: g.pair))
+    }
+
+    /// Status-menu lines for the guard (empty when not applicable).
+    func focusriteLines(firstChannel: Int) -> [String] {
+        let t = T(pl: uiPolish)
+        let target = guardedOutput
+            ?? outputDevices.first(where: { $0.id == selectedOutputID }).map { ($0, firstChannel) }
+        guard let (dev, pair) = target, let issues = focusriteIssues(output: dev, pair: pair) else { return [] }
+        if issues.isEmpty { return [t.focusriteOK(pair)] }
+        return issues.map { t.focusriteLine(t.focusriteIssue($0, pair: pair)) }
+    }
+
+    /// Drop a pending ch 1–2 confirm (timeout, or the pair/device changed).
+    func disarmSpeakerConfirm() {
+        guard speakerConfirmPending else { return }
+        speakerConfirmPending = false
+        speakerConfirmToken += 1
+        if lastError == T(pl: uiPolish).speakerConfirm { lastError = nil }
+    }
+
+    /// Give the system output back (best-effort; never fails a stop). Only
+    /// undoes our own switch: an output the user picked meanwhile stays.
+    private func restoreDefaultOutput() {
+        let d = UserDefaults.standard
+        guard let saved = d.string(forKey: Self.restoreOutputKey) else { return }
+        let switched = d.string(forKey: Self.switchedOutputKey)
+        d.removeObject(forKey: Self.restoreOutputKey)
+        d.removeObject(forKey: Self.switchedOutputKey)
+        if let cur = DeviceManager.defaultOutputDevice(), let switched,
+           DeviceManager.uid(of: cur) != switched { return }
+        guard let id = DeviceManager.device(forUID: saved) else { return }
+        try? DeviceManager.setDefaultOutputDevice(id)
     }
 
     /// First channels of 6-channel banks (hard 5.1): 1–6, 2–7, … never past
@@ -295,29 +443,35 @@ final class BridgeController: ObservableObject {
         bridge?.prefill = n
     }
 
+    /// Watchdog: replug, sample-rate flip or channel-layout change under a
+    /// shared device must never keep streaming onto a re-routed layout.
+    private func checkDevices() {
+        guard bridge != nil, let wIn = watchInID, let wOut = watchOutID else { return }
+        let t = T(pl: uiPolish)
+        let devs = DeviceManager.allDevices()
+        let inDev = devs.first(where: { $0.id == wIn })
+        let outDev = devs.first(where: { $0.id == wOut })
+        let changed = inDev == nil || outDev == nil
+            || DeviceManager.nominalSampleRate(wIn) != watchInRate
+            || DeviceManager.nominalSampleRate(wOut) != watchOutRate
+            || inDev?.inputChannels != watchInChannels
+            || outDev?.outputChannels != watchOutChannels
+        guard changed else { return }
+        stop()
+        statusLine = t.stoppedDeviceChanged
+        fail(t.deviceChangedHelp)
+        refreshDevices()
+    }
+
     private func tick() {
         guard let b = bridge else { return }
         let t = T(pl: uiPolish)
         if !b.isAlive {
-            let msg = b.lastEncoderError.isEmpty ? t.ffmpegExited : b.lastEncoderError
+            let msg = b.lastEncoderError.isEmpty ? t.encoderStopped : b.lastEncoderError
             stop()
             statusLine = "\(t.stopped): \(msg)"
             fail(msg)
             return
-        }
-        // Watchdog: replug or sample-rate flip under a shared device must never
-        // keep streaming onto a re-routed layout — stop instead.
-        if let wIn = watchInID, let wOut = watchOutID {
-            let stillThere = Set(DeviceManager.allDevices().map(\.id))
-            let ratesChanged = DeviceManager.nominalSampleRate(wIn) != watchInRate
-                || DeviceManager.nominalSampleRate(wOut) != watchOutRate
-            if !stillThere.contains(wIn) || !stillThere.contains(wOut) || ratesChanged {
-                stop()
-                statusLine = t.stoppedDeviceChanged
-                fail(t.deviceChangedHelp)
-                refreshDevices()
-                return
-            }
         }
         let s = b.stats
         let mode = s.playing ? t.streaming : t.buffering

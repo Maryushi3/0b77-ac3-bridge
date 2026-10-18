@@ -1,12 +1,13 @@
 #!/bin/sh
-# Cut a 0B77 release: clean-tree check, bundle, DMG, annotated tag.
-# Publishes via `gh` when available; otherwise prints the manual steps.
+# Cut a 0B77 release: clean-tree check, local bundle + DMG smoke, annotated
+# tag, push. Publishing is CI's job: the tag push triggers release.yml, which
+# builds the DMG and creates the GitHub release (CHANGELOG notes). Creating it
+# here too would race that workflow.
 # Usage: Scripts/release.sh <version>   (e.g. Scripts/release.sh 0.2.0)
 set -eu
 cd "$(dirname "$0")/.."
 VER="${1:?usage: Scripts/release.sh <version>}"
 TAG="v$VER"
-DMG="0B77-$VER-macOS-arm64.dmg"
 
 [ -z "$(git status --porcelain)" ] || {
   echo "ERROR: tree not clean — commit first"; exit 1
@@ -24,13 +25,8 @@ fi
 ./Scripts/release-notes.sh "$VER" >/dev/null 2>&1 \
   || echo "NOTE: no CHANGELOG section for $VER — release will use generated notes"
 
+git push origin main "$TAG"
+echo "pushed $TAG: release.yml builds and publishes the release"
 if command -v gh >/dev/null 2>&1; then
-  git push origin main "$TAG"
-  gh release create "$TAG" "$DMG" --title "0B77 $VER" --generate-notes
-  echo "published: $(gh release view "$TAG" --json url -q .url)"
-else
-  echo "gh not installed — publish with:"
-  echo "  git push origin main $TAG"
-  echo "  gh release create $TAG $DMG --title \"0B77 $VER\" --generate-notes"
-  echo "or upload $PWD/$DMG to the $TAG release on github.com (needs: brew install gh + gh auth login)"
+  echo "watch it with: gh run watch \$(gh run list --workflow release.yml -L1 --json databaseId -q '.[0].databaseId')"
 fi

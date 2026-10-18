@@ -3,11 +3,16 @@ import Foundation
 
 struct AudioDeviceInfo: Identifiable, Hashable {
     let id: AudioDeviceID
+    /// Stable across replugs/reboots (AudioDeviceIDs are not).
+    let uid: String
     let name: String
+    let manufacturer: String
     let inputChannels: Int
     let outputChannels: Int
 
     var idValue: UInt32 { id }
+    /// Focusrite interface: Start/streaming go through the mixer guard.
+    var isFocusrite: Bool { manufacturer.localizedCaseInsensitiveContains("focusrite") }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
 }
@@ -44,9 +49,12 @@ enum DeviceManager {
         guard let name = stringProperty(id, selector: kAudioDevicePropertyDeviceNameCFString)
             ?? stringProperty(id, selector: kAudioObjectPropertyName)
         else { return nil }
+        let uid = stringProperty(id, selector: kAudioDevicePropertyDeviceUID) ?? ""
+        let manufacturer = stringProperty(id, selector: kAudioObjectPropertyManufacturer) ?? ""
         let ins = channelCount(id, scope: kAudioDevicePropertyScopeInput)
         let outs = channelCount(id, scope: kAudioDevicePropertyScopeOutput)
-        return AudioDeviceInfo(id: id, name: name, inputChannels: ins, outputChannels: outs)
+        return AudioDeviceInfo(id: id, uid: uid, name: name, manufacturer: manufacturer,
+                               inputChannels: ins, outputChannels: outs)
     }
 
     private static func stringProperty(_ id: AudioDeviceID, selector: AudioObjectPropertySelector) -> String? {
@@ -70,22 +78,21 @@ enum DeviceManager {
             mElement: kAudioObjectPropertyElementMain)
         var size: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(id, &addr, 0, nil, &size) == noErr else { return 0 }
-        let buf = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: 1)
+        let buf = UnsafeMutableRawPointer.allocate(
+            byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
         defer { buf.deallocate() }
         guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, buf) == noErr else { return 0 }
-        let abl = buf.bindMemory(to: AudioBufferList.self, capacity: 1).pointee
-        return withUnsafePointer(to: abl) { ptr in
-            let list = UnsafeRawPointer(ptr).assumingMemoryBound(to: AudioBufferList.self)
-            var total = 0
-            for i in 0..<Int(list.pointee.mNumberBuffers) {
-                let b = UnsafeRawPointer(list)
-                    .advanced(by: MemoryLayout<AudioBufferList>.offset(of: \.mBuffers)!)
-                    .assumingMemoryBound(to: AudioBuffer.self)
-                    .advanced(by: i).pointee
-                total += Int(b.mNumberChannels)
-            }
-            return total
-        }
+        // Walk the list in place: it holds one AudioBuffer per stream.
+        let list = UnsafeMutableAudioBufferListPointer(buf.assumingMemoryBound(to: AudioBufferList.self))
+        return list.reduce(0) { $0 + Int($1.mNumberChannels) }
+    }
+
+    static func uid(of id: AudioDeviceID) -> String? {
+        stringProperty(id, selector: kAudioDevicePropertyDeviceUID)
+    }
+
+    static func device(forUID uid: String) -> AudioDeviceID? {
+        allDevices().first(where: { $0.uid == uid })?.id
     }
 
     static func nominalSampleRate(_ id: AudioDeviceID) -> Double {
@@ -129,4 +136,69 @@ enum DeviceManager {
                               "Could not switch system output (OSStatus \(status))"])
         }
     }
+}
+
+/// HAL property listeners for the running bridge's devices: list changes,
+/// death, nominal rate and channel layout. `onChange` runs on the main queue;
+/// the receiver re-checks what actually changed (any device list change fires).
+///
+/// Uses the C-function listener API: removal matches (proc, clientData)
+/// exactly. The block API matches by block identity, and Swift re-bridges a
+/// closure into a fresh block per call, so block listeners never come off.
+final class DeviceWatch {
+    /// Callback target. Outlives the watch briefly (see invalidate) so a HAL
+    /// callback already in flight never touches freed memory.
+    private final class Box: @unchecked Sendable {
+        let onChange: @Sendable () -> Void
+        init(_ f: @escaping @Sendable () -> Void) { onChange = f }
+    }
+
+    private static let proc: AudioObjectPropertyListenerProc = { _, _, _, client in
+        guard let client else { return noErr }
+        let box = Unmanaged<Box>.fromOpaque(client).takeUnretainedValue()
+        DispatchQueue.main.async { box.onChange() }
+        return noErr
+    }
+
+    private var registrations: [(AudioObjectID, AudioObjectPropertyAddress)] = []
+    private var box: Box?
+    private let client: UnsafeMutableRawPointer
+
+    init(devices: [AudioDeviceID], onChange: @escaping @Sendable () -> Void) {
+        let b = Box(onChange)
+        box = b
+        client = Unmanaged.passRetained(b).toOpaque()
+        add(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDevices)
+        for d in devices {
+            add(d, kAudioDevicePropertyDeviceIsAlive)
+            add(d, kAudioDevicePropertyNominalSampleRate)
+            add(d, kAudioDevicePropertyStreamConfiguration, scope: kAudioDevicePropertyScopeInput)
+            add(d, kAudioDevicePropertyStreamConfiguration, scope: kAudioDevicePropertyScopeOutput)
+        }
+    }
+
+    private func add(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector,
+                     scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: sel, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+        if AudioObjectAddPropertyListener(obj, &addr, Self.proc, client) == noErr {
+            registrations.append((obj, addr))
+        }
+    }
+
+    func invalidate() {
+        guard let b = box else { return }
+        for (obj, addr) in registrations {
+            var a = addr
+            AudioObjectRemovePropertyListener(obj, &a, Self.proc, client)
+        }
+        registrations = []
+        box = nil
+        // Drop the callback's retain after any in-flight callback is done.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            Unmanaged.passUnretained(b).release()
+        }
+    }
+
+    deinit { invalidate() }
 }

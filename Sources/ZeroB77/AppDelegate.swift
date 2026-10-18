@@ -14,6 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let menu = NSMenu()
     private var statusItems: [NSMenuItem] = []
     private var poll: Timer?
+    private var signalSources: [DispatchSourceSignal] = []
 
     // MARK: - launch
 
@@ -24,28 +25,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func applicationDidFinishLaunchingMain() {
-        MainActor.assumeIsolated {
-            self.settings = BridgeSettings()
-            self.controller = BridgeController()
-            self.controller.restoreSelection(settings: self.settings)
-            self.controller.onError = { [weak self] msg in self?.alert(msg) }
-            self.controller.uiPolish = self.settings.usePolish
-        }
+        settings = BridgeSettings()
+        controller = BridgeController()
+        controller.restoreSelection(settings: settings)
+        controller.onError = { [weak self] msg in self?.alert(msg) }
+        controller.uiPolish = settings.usePolish
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.imagePosition = .imageOnly
         statusItem.button?.toolTip = "0B77"
         menu.delegate = self
         statusItem.menu = menu
-        MainActor.assumeIsolated { self.rebuildMenu() }
+        rebuildMenu()
         poll = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refreshLive() }
+        }
+        // launchctl bootout / kill / Ctrl-C: quit normally so willTerminate
+        // stops the bridge and gives the system output back.
+        for sig in [SIGTERM, SIGINT, SIGHUP] {
+            signal(sig, SIG_IGN)
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            src.setEventHandler { NSApplication.shared.terminate(nil) }
+            src.resume()
+            signalSources.append(src)
         }
     }
 
     // MARK: - menu build (main thread throughout)
 
     nonisolated func menuNeedsUpdate(_ menu: NSMenu) {
-        MainActor.assumeIsolated { self.rebuildMenu() }
+        MainActor.assumeIsolated {
+            // Fresh device list on every open (hot-plugged devices show up);
+            // pickers are locked while running, so leave it alone then.
+            if let c = self.controller, !c.isRunning { c.refreshDevices() }
+            self.rebuildMenu()
+        }
     }
 
     private func rebuildMenu() {
@@ -173,14 +186,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func statusLines(_ t: T) -> [String] {
         guard let controller else { return [] }
         let c = controller
+        let guardLines = settings.map { c.focusriteLines(firstChannel: $0.firstChannel) } ?? []
         if c.isRunning {
             var lines = [c.runSummary.isEmpty ? c.statusLine : c.runSummary]
             lines += c.statusLine.components(separatedBy: "\n")
+            lines += guardLines
             if let err = c.lastError { lines.append(err) }
             return lines
         }
         var lines = [c.statusLine]
         lines += c.preflightWarnings()
+        lines += guardLines
         if let err = c.lastError { lines.append(err) }
         return lines
     }
@@ -203,81 +219,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         a.runModal()
     }
 
-    // MARK: - actions (main thread; controller is @MainActor)
+    // MARK: - actions (main thread: AppKit calls them on the main actor)
 
     @objc private func doToggle() {
-        MainActor.assumeIsolated { [weak self] in guard let self, let controller = self.controller else { return }; controller.toggle(settings: settings) }
+        guard let controller, let settings else { return }
+        controller.toggle(settings: settings)
     }
 
     @objc private func pickInput(_ sender: NSMenuItem) {
         guard let id = (sender.representedObject as? NSNumber)?.uint32Value else { return }
-        MainActor.assumeIsolated { [weak self] in self?.controller?.selectedInputID = id }
+        controller?.selectedInputID = id
     }
 
     @objc private func pickOutput(_ sender: NSMenuItem) {
         guard let id = (sender.representedObject as? NSNumber)?.uint32Value else { return }
-        MainActor.assumeIsolated { [weak self] in self?.controller?.selectedOutputID = id }
+        controller?.selectedOutputID = id
+        controller?.disarmSpeakerConfirm()
     }
 
     @objc private func pickChannel(_ sender: NSMenuItem) {
         guard let v = (sender.representedObject as? NSNumber)?.intValue else { return }
-        MainActor.assumeIsolated { [weak self] in self?.settings?.firstChannel = v }
+        settings?.firstChannel = v
+        controller?.disarmSpeakerConfirm()
     }
 
     @objc private func pickInChannel(_ sender: NSMenuItem) {
         guard let v = (sender.representedObject as? NSNumber)?.intValue else { return }
-        MainActor.assumeIsolated { [weak self] in self?.settings?.firstInChannel = v }
+        settings?.firstInChannel = v
     }
 
     @objc private func pickBitrate(_ sender: NSMenuItem) {
         guard let v = (sender.representedObject as? NSNumber)?.intValue else { return }
-        MainActor.assumeIsolated { [weak self] in self?.settings?.bitrate = v }
+        settings?.bitrate = v
     }
 
     @objc private func pickBuffer(_ sender: NSMenuItem) {
         guard let v = (sender.representedObject as? NSNumber)?.intValue else { return }
-        MainActor.assumeIsolated { [weak self] in
-            self?.settings?.prefill = v
-            self?.controller?.applyPrefill(v)
-        }
+        settings?.prefill = v
+        controller?.applyPrefill(v)
     }
 
     @objc private func pickLanguage(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String else { return }
-        MainActor.assumeIsolated { [weak self] in
-            self?.settings?.language = key
-            if let s = self?.settings { self?.controller?.uiPolish = s.usePolish }
-        }
+        settings?.language = key
+        if let settings { controller?.uiPolish = settings.usePolish }
     }
 
     @objc private func doCheckUpdates() {
-        Task { @MainActor [weak self] in
+        Task { [weak self] in
             await self?.controller?.checkForUpdates(manual: true)
         }
     }
 
     @objc private func openDownload() {
-        MainActor.assumeIsolated { [weak self] in
-            if let u = self?.controller?.updateURL, let url = URL(string: u) {
-                NSWorkspace.shared.open(url)
-            }
+        if let u = controller?.updateURL, let url = URL(string: u) {
+            NSWorkspace.shared.open(url)
         }
     }
 
     @objc private func showAboutPanel() {
-        MainActor.assumeIsolated { [weak self] in
-            guard let self, let settings = self.settings, let controller = self.controller else { return }
-            let t = T(pl: settings.usePolish)
-            let credits = NSMutableAttributedString(string: "\(t.madeBy)\n")
-            credits.append(NSAttributedString(
-                string: t.repoURL,
-                attributes: [.link: t.repoURL, .foregroundColor: NSColor.linkColor]))
-            credits.append(NSAttributedString(string: "\n\(t.built(controller.buildDate))"))
-            NSApplication.shared.orderFrontStandardAboutPanel(options: [
-                .applicationName: "0B77",
-                .applicationVersion: controller.appVersion,
-                .credits: credits,
-            ])
-        }
+        guard let settings, let controller else { return }
+        let t = T(pl: settings.usePolish)
+        let credits = NSMutableAttributedString(string: "\(t.madeBy)\n")
+        credits.append(NSAttributedString(
+            string: t.repoURL,
+            attributes: [.link: t.repoURL, .foregroundColor: NSColor.linkColor]))
+        credits.append(NSAttributedString(string: "\n\(t.built(controller.buildDate))"))
+        NSApplication.shared.orderFrontStandardAboutPanel(options: [
+            .applicationName: "0B77",
+            .applicationVersion: controller.appVersion,
+            .credits: credits,
+        ])
     }
 }
