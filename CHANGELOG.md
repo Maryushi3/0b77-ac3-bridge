@@ -5,13 +5,14 @@ you cut the release; if it's missing, GitHub auto-generates notes instead.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-10-18
+
 - Focusrite mixer guard: with a Focusrite interface as output, 0B77 reads
   the mixer live from Focusrite Control and refuses to start unless S/PDIF
   carries only the output pair (unmuted, 0 dB, centred; everything else in
   the feeding mix muted; no talkback; S/PDIF mode; clock locked at 48 kHz).
   Any mixer change that breaks this while streaming stops the AC-3 stream.
   Fails closed when Focusrite Control isn't reachable.
-
 - Fix: channel counts and channel mapping on multi-stream devices (aggregate
   devices, some USB interfaces); previously garbage counts and writes past
   the end of the device buffer
