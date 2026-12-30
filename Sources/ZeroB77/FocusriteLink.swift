@@ -65,7 +65,7 @@ final class FocusriteLink: @unchecked Sendable {
 
     private func run(_ gen: Int) {
         while alive(gen) {
-            let port = Self.discoverPort() ?? Self.defaultPort
+            let port = autoreleasepool { Self.discoverPort() } ?? Self.defaultPort
             if let sock = Self.connect(port: port) {
                 lock.lock(); fd = sock; lock.unlock()
                 session(sock, gen)
@@ -99,7 +99,11 @@ final class FocusriteLink: @unchecked Sendable {
             let n = recv(sock, &buf, buf.count, 0)
             guard n > 0 else { return }  // closed / error / stop()
             inbox.append(contentsOf: buf[0..<n])
-            for frame in takeFrames() { handle(frame, sock, gen) }
+            // This thread lives as long as the link: nothing else drains what XMLParser
+            // autoreleases (~1 KB per meter message, gigabytes over days).
+            autoreleasepool {
+                for frame in takeFrames() { handle(frame, sock, gen) }
+            }
         }
     }
 

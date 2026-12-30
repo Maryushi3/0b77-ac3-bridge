@@ -1,22 +1,6 @@
 import CoreAudio
 import Foundation
 
-struct AudioDeviceInfo: Identifiable, Hashable {
-    let id: AudioDeviceID
-    /// Stable across replugs/reboots (AudioDeviceIDs are not).
-    let uid: String
-    let name: String
-    let manufacturer: String
-    let inputChannels: Int
-    let outputChannels: Int
-
-    var idValue: UInt32 { id }
-    /// Focusrite interface: Start/streaming go through the mixer guard.
-    var isFocusrite: Bool { manufacturer.localizedCaseInsensitiveContains("focusrite") }
-    func hash(into hasher: inout Hasher) { hasher.combine(id) }
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
-}
-
 enum DeviceManager {
     static func allDevices() -> [AudioDeviceInfo] {
         var addr = AudioObjectPropertyAddress(
@@ -53,8 +37,94 @@ enum DeviceManager {
         let manufacturer = stringProperty(id, selector: kAudioObjectPropertyManufacturer) ?? ""
         let ins = channelCount(id, scope: kAudioDevicePropertyScopeInput)
         let outs = channelCount(id, scope: kAudioDevicePropertyScopeOutput)
-        return AudioDeviceInfo(id: id, uid: uid, name: name, manufacturer: manufacturer,
-                               inputChannels: ins, outputChannels: outs)
+        var info = AudioDeviceInfo(id: id, uid: uid, name: name, manufacturer: manufacturer,
+                                   inputChannels: ins, outputChannels: outs)
+        guard isAggregate(transportType(id)) else {
+            let focusrite = madeByFocusrite(manufacturer)
+            info.inputParts = [ChannelPart(uid: uid, first: 1, count: ins, isFocusrite: focusrite)]
+            info.outputParts = [ChannelPart(uid: uid, first: 1, count: outs, isFocusrite: focusrite)]
+            return info
+        }
+        guard let subs = subDevices(id), let composition = composition(id) else {
+            info.layoutKnown = false
+            return info
+        }
+        // Members' channels follow each other in list order, except in a
+        // stacked (multi-output) device, where every member gets channel 1 up.
+        let stacked = (composition[kAudioAggregateDeviceIsStackedKey] as? NSNumber)?.boolValue ?? false
+        // The main member sets the clock, so its own drift flag has no effect.
+        let main = composition[kAudioAggregateDeviceMainSubDeviceKey] as? String
+        let drifting = Set((composition[kAudioAggregateDeviceSubDeviceListKey] as? [[String: Any]] ?? [])
+            .filter { ($0[kAudioSubDeviceDriftCompensationKey] as? NSNumber)?.boolValue ?? false }
+            .compactMap { $0[kAudioSubDeviceUIDKey] as? String }
+            .filter { $0 != main })
+        func parts(_ scope: AudioObjectPropertyScope) -> [ChannelPart] {
+            var list: [ChannelPart] = []
+            var first = 1
+            for sub in subs {
+                let n = channelCount(sub, scope: scope)
+                guard n > 0 else { continue }
+                let subUID = self.uid(of: sub) ?? ""
+                list.append(ChannelPart(
+                    uid: subUID, first: first, count: n,
+                    isFocusrite: madeByFocusrite(stringProperty(sub, selector: kAudioObjectPropertyManufacturer) ?? ""),
+                    driftCorrected: drifting.contains(subUID)))
+                if !stacked { first += n }
+            }
+            return list
+        }
+        info.inputParts = parts(kAudioDevicePropertyScopeInput)
+        info.outputParts = parts(kAudioDevicePropertyScopeOutput)
+        // Members that don't add up mean the channel map would be a guess.
+        info.layoutKnown = stacked || info.outputParts.reduce(0) { $0 + $1.count } == outs
+        return info
+    }
+
+    private static func madeByFocusrite(_ manufacturer: String) -> Bool {
+        manufacturer.localizedCaseInsensitiveContains("focusrite")
+    }
+
+    private static func isAggregate(_ transport: UInt32) -> Bool {
+        transport == kAudioDeviceTransportTypeAggregate || transport == kAudioDeviceTransportTypeAutoAggregate
+    }
+
+    private static func transportType(_ id: AudioDeviceID) -> UInt32 {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var type: UInt32 = kAudioDeviceTransportTypeUnknown
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &type) == noErr
+        else { return kAudioDeviceTransportTypeUnknown }
+        return type
+    }
+
+    /// Active members of an aggregate; nil when they can't be read.
+    private static func subDevices(_ id: AudioDeviceID) -> [AudioDeviceID]? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioAggregateDevicePropertyActiveSubDeviceList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &addr, 0, nil, &size) == noErr else { return nil }
+        guard size > 0 else { return [] }
+        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &ids) == noErr else { return nil }
+        return Array(ids.prefix(Int(size) / MemoryLayout<AudioDeviceID>.size))
+    }
+
+    private static func composition(_ id: AudioDeviceID) -> NSDictionary? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioAggregateDevicePropertyComposition,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var dict: CFDictionary = [:] as CFDictionary
+        var size = UInt32(MemoryLayout<CFDictionary>.size)
+        let status = withUnsafeMutablePointer(to: &dict) {
+            AudioObjectGetPropertyData(id, &addr, 0, nil, &size, $0)
+        }
+        return status == noErr ? dict as NSDictionary : nil
     }
 
     private static func stringProperty(_ id: AudioDeviceID, selector: AudioObjectPropertySelector) -> String? {
@@ -93,6 +163,24 @@ enum DeviceManager {
 
     static func device(forUID uid: String) -> AudioDeviceID? {
         allDevices().first(where: { $0.uid == uid })?.id
+    }
+
+    /// The device with this UID if sound can come out of it. Aggregates stay
+    /// listed with no channels when all their members are gone.
+    static func usableOutput(uid: String) -> AudioDeviceID? {
+        allDevices().first(where: { $0.uid == uid && $0.outputChannels > 0 })?.id
+    }
+
+    /// Hardware, i.e. not a virtual or aggregate device (those can be silent).
+    static func isRealOutput(_ id: AudioDeviceID) -> Bool {
+        let t = transportType(id)
+        return t != kAudioDeviceTransportTypeVirtual && t != kAudioDeviceTransportTypeUnknown && !isAggregate(t)
+    }
+
+    /// Where to land when the output to restore is gone: built-in first.
+    static func fallbackOutput() -> AudioDeviceID? {
+        let real = outputCandidates().map(\.id).filter(isRealOutput)
+        return real.first { transportType($0) == kAudioDeviceTransportTypeBuiltIn } ?? real.first
     }
 
     static func nominalSampleRate(_ id: AudioDeviceID) -> Double {
@@ -139,7 +227,7 @@ enum DeviceManager {
 }
 
 /// HAL property listeners for the running bridge's devices: list changes,
-/// death, nominal rate and channel layout. `onChange` runs on the main queue;
+/// death, nominal rate, channel layout and aggregate members. `onChange` runs on the main queue;
 /// the receiver re-checks what actually changed (any device list change fires).
 ///
 /// Uses the C-function listener API: removal matches (proc, clientData)
@@ -174,6 +262,9 @@ final class DeviceWatch {
             add(d, kAudioDevicePropertyNominalSampleRate)
             add(d, kAudioDevicePropertyStreamConfiguration, scope: kAudioDevicePropertyScopeInput)
             add(d, kAudioDevicePropertyStreamConfiguration, scope: kAudioDevicePropertyScopeOutput)
+            // Aggregates only; plain devices refuse these, which is fine.
+            add(d, kAudioAggregateDevicePropertyActiveSubDeviceList)
+            add(d, kAudioAggregateDevicePropertyComposition)
         }
     }
 

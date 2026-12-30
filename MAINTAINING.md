@@ -11,7 +11,8 @@ Package.swift            SwiftPM package (product 0B77, target ZeroB77 —
 Sources/ZeroB77/         ZeroB77App (entry + BridgeController), AppDelegate
                          (NSStatusItem + NSMenu UI), AudioBridge (HAL IO,
                          rings, pump), StaticEncoder (in-process AC-3),
-                         EncoderProcess (ffmpeg-child fallback), DeviceManager
+                         EncoderProcess (ffmpeg-child fallback), DeviceModel
+                         (device info + DeviceRules), DeviceManager
                          (CoreAudio enum + DeviceWatch), FocusriteLink
                          (Focusrite Control client), FocusriteGuard (mixer
                          model + S/PDIF check), BridgeSettings (UserDefaults),
@@ -22,7 +23,8 @@ Scripts/                 bundle.sh, make-dmg.sh, release.sh,
                          release-notes.sh, install.sh, install-login-item.sh,
                          build-ffmpeg.sh, golden-test.sh (+ golden-main.c),
                          loopback-test.sh (+ loopback-main.swift),
-                         guard-test.sh (+ guard-main.swift)
+                         guard-test.sh (+ guard-main.swift),
+                         device-test.sh (+ device-main.swift)
 LICENSE                  MIT (ours)
 THIRD_PARTY_NOTICES.md   FFmpeg LGPL notice; bundled into the .app with
                          ThirdParty/COPYING.LGPLv2.1
@@ -61,9 +63,15 @@ Settings persist in UserDefaults (bundle id `moe.mary.0b77`).
   AudioBuffer's own `mNumberChannels` + its stream's virtual format, so
   multi-stream devices map correctly instead of writing past buffer ends.
 - **Watchdog is event-driven.** While streaming, `DeviceWatch` registers HAL
-  listeners (device list, is-alive, nominal rate, stream configuration) on
-  both devices; any callback re-checks presence, rates and channel counts
-  against what Start captured and stops on a mismatch. No polling.
+  listeners (device list, is-alive, nominal rate, stream configuration,
+  aggregate members) on both devices; any callback re-checks presence, rates
+  and channel layout against what Start captured and stops on a mismatch. No
+  polling.
+- **Device decisions are pure functions.** `DeviceRules` (saved-device lookup,
+  channel choice, speaker confirmation, routing problems, layout comparison)
+  works on `ChannelPart`s: which real device sits behind which channels, also
+  inside aggregates. Start re-checks everything on fresh state after each
+  wait; nothing suspends between the last check and the running stream.
 - **Focusrite mixer guard via Focusrite Control's server.** Focusrite
   Control (Gen 2/3 era) runs a root `FocusriteControlServer` on loopback
   (TCP 49152; announced on UDP 30096–30098 in reply to
@@ -85,7 +93,9 @@ Settings persist in UserDefaults (bundle id `moe.mary.0b77`).
 - **System output switch is persisted.** Start stores the previous default
   output's UID (plus the one we switched to); stop/quit/SIGTERM restore it,
   and launch restores a leftover from a crash. Only our own switch is undone:
-  if the user picked another output meanwhile, it stays.
+  if the user picked another output meanwhile, it stays. A previous output
+  that is gone gets a hardware fallback (built-in first) and is restored when
+  it returns, unless the user picked something else by then.
 - **Unsigned distribution.** Ad-hoc signature, no notarization, no paid
   account — hence LaunchAgents instead of `SMAppService` for login items.
 - **Update check, not auto-update.** The app polls the GitHub latest-release
@@ -100,9 +110,10 @@ Settings persist in UserDefaults (bundle id `moe.mary.0b77`).
 ./Scripts/golden-test.sh [kbps]   # static encoder == ffmpeg CLI, byte for byte
 ./Scripts/loopback-test.sh        # live: real AudioBridge through BlackHole
 ./Scripts/guard-test.sh           # Focusrite guard rules, synthetic device
+./Scripts/device-test.sh          # device rules (aggregates, saved devices)
 ```
 
-The guard test needs nothing but swiftc (CI runs it). The golden test needs
+The guard and device tests need nothing but swiftc (CI runs them). The golden test needs
 Homebrew ffmpeg at the pinned version; CI runs it and
 skips (with a notice) when brew has moved on — bump `build-ffmpeg.sh` then.
 The loopback test is local only (BlackHole + microphone access for the
@@ -115,8 +126,8 @@ killed ffmpeg child.
 ```sh
 swift build                    # sanity check
 ./Scripts/bundle.sh release    # 0B77.app; VERSION env bakes the plist version
-./Scripts/make-dmg.sh 0.2.0    # DMG
-./Scripts/release.sh 0.2.0     # above + annotated tag v0.2.0
+./Scripts/make-dmg.sh 0.2.1    # DMG
+./Scripts/release.sh 0.2.1     # above + annotated tag v0.2.1
 ```
 
 CI (`macos-15`): every push/PR runs build + bundle + DMG smoke with the DMG

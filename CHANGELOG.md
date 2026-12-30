@@ -5,6 +5,36 @@ you cut the release; if it's missing, GitHub auto-generates notes instead.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-30
+
+- Fix: memory leak while a Focusrite output was selected (gigabytes over a few
+  days); same leak in the ffmpeg fallback engine while streaming
+- Fix: launching before the audio interface was ready switched to another
+  output and overwrote the saved channel pair. A missing device now shows as
+  "not connected" and is reselected when it returns; the saved pair survives
+  outputs with fewer channels
+- Fix: system sound stayed on BlackHole when the previous output was gone at
+  stop. The built-in speakers take over, and the previous output is restored
+  when it returns
+- Fix: `install.sh` left the old version in place when updating; it also
+  refuses anything that isn't 0B77.app and resolves relative paths correctly
+- Fix: crash on infinite input samples
+- Aggregate and multi-output devices: the Focusrite mixer guard covers
+  interfaces inside them, and Start refuses pairs across two devices, drift
+  correction on the output, and outputs that contain the input. Changing the
+  members while streaming stops the bridge
+- Starting on channel 1 or 2 asks in a dialog instead of a second menu press
+- Start checks devices again after every dialog and wait; device and channel
+  picks are locked meanwhile
+- Raising the buffer while streaming takes effect right away (at most one
+  short gap)
+- The status submenu updates while the menu is open
+- Device picks are saved right away, not only after a successful Start
+- "Check for Updates" always shows a result; background checks run daily
+- Fix: About opened behind other windows, the menu-bar icon was blank for a
+  second at launch, the Polish UI said "Stopped"
+- Fix: a hung ffmpeg child (fallback engine) is now killed on stop
+
 ## [0.2.0] - 2026-10-18
 
 - Focusrite mixer guard: with a Focusrite interface as output, 0B77 reads

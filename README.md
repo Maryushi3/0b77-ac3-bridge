@@ -47,9 +47,12 @@ Made by Mary, with help of Meta Spark 1.3.
 Pick input (your 6ch virtual device), output, and the channel pair carrying
 the S/PDIF feed (e.g. 9–10 on an 18i20 whose mixer routes them to S/PDIF),
 then start. The device lists refresh every time you open the menu, so
-hot-plugged devices just show up. Starting routes the system output to the
+hot-plugged devices just show up. Your picks are remembered: while a picked
+device is unplugged the menu shows it as not connected, and it comes back by
+itself once it returns. Starting routes the system output to the
 bridge input automatically; stopping or quitting puts the previous output
-back (unless you picked another one in the meantime). The menu icon shows a
+back (unless you picked another one in the meantime; if the previous one is
+gone, the built-in speakers take over until it returns). The menu icon shows a
 dim dot grid when idle and a lit cyan grid while streaming; the Status
 submenu reports buffer fill, dropouts, and input level.
 
@@ -59,12 +62,14 @@ lists them.
 
 Safety rules the app enforces:
 
-- Input and output can't be the same device.
-- Channels 1–2 (your speakers) need a two-step confirm — encoded AC-3 there
-  is full-scale noise. The confirm expires after 15 s or when you change the
-  output pair.
+- Input and output can't be the same device, also not inside an aggregate or
+  multi-output device.
+- Pairs that include channel 1 or 2 of a device (your speakers) ask for
+  confirmation on every Start: encoded AC-3 there is full-scale noise.
+- In an aggregate device the pair must sit on one member, with drift
+  correction off for it (resampling breaks AC-3).
 - Unplugging a device, flipping a sample rate or changing a device's channel
-  layout stops the bridge immediately; verify devices and channels, start
+  layout or aggregate members stops the bridge immediately; verify devices and channels, start
   again.
 - The output device stays shared with the system: nothing else gets muted or
   reconfigured. Keeping other apps off your S/PDIF pair is on you.
@@ -88,6 +93,9 @@ submenu). While streaming, any mixer change that breaks a rule stops the
 AC-3 stream immediately — e.g. unmuting Playback 1–2 in the S/PDIF mix to go
 back to stereo/upmix on the receiver. It fails closed: if Focusrite Control
 isn't running or its state can't be read, there's no stream.
+
+Aggregate and multi-output devices that contain a Focusrite interface are
+checked the same way, for pairs that land on the interface.
 
 0B77 only reads; it never changes the mixer. It shows up in Focusrite
 Control under Remote Devices as "0B77"; approving it isn't needed.

@@ -89,11 +89,10 @@ final class EncoderProcess: @unchecked Sendable {
         try? stdinHandle.close()
         if process.isRunning {
             process.terminate()
-            // Give it a beat, then escalate like the Python version did.
-            DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [weak self] in
-                if self?.process.isRunning == true {
-                    self?.process.interrupt()
-                }
+            // Give it a beat, then force it. Strong self: the bridge drops us
+            // right after this call.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [self] in
+                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
             }
         }
     }

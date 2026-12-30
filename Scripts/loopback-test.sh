@@ -25,7 +25,7 @@ clang -c -O2 -mmacosx-version-min=14.0 Sources/CZeroB77/zb77.c \
 cp Scripts/loopback-main.swift "$T/main.swift"
 swiftc -O -target arm64-apple-macos14.0 -I "$T/CZeroB77" \
   Sources/ZeroB77/AudioBridge.swift Sources/ZeroB77/StaticEncoder.swift \
-  Sources/ZeroB77/DeviceManager.swift Sources/ZeroB77/EncoderProcess.swift \
+  Sources/ZeroB77/DeviceModel.swift Sources/ZeroB77/DeviceManager.swift Sources/ZeroB77/EncoderProcess.swift \
   "$T/main.swift" "$T/zb77.o" \
   ThirdParty/lib/libavformat.a ThirdParty/lib/libavcodec.a ThirdParty/lib/libavutil.a \
   -o "$T/loopback" >"$T/build.log" 2>&1 || {

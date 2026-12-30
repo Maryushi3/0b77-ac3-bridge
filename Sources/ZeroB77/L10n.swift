@@ -20,6 +20,12 @@ struct T {
     func channelsIn(_ n: Int) -> String { pl ? "\(n) wej." : "\(n) in" }
     func channelsOut(_ n: Int) -> String { pl ? "\(n) wyj." : "\(n) out" }
 
+    func notConnected(_ name: String) -> String { pl ? "\(name) (niepodłączone)" : "\(name) (not connected)" }
+
+    func tooFewChannels(_ name: String) -> String {
+        pl ? "\(name) (za mało kanałów)" : "\(name) (too few channels)"
+    }
+
     // Settings
     var firstChannelLabel: String { pl ? "Kanały wyjścia" : "Output channels" }
     func channelPair(_ ch: Int) -> String { "\(ch)–\(ch + 1)" }
@@ -34,12 +40,24 @@ struct T {
     // Buttons
     var start: String { "Start" }
     var stop: String { "Stop" }
-    var confirmSpeakers: String { pl ? "Potwierdź: start na 1–2" : "Confirm: start on 1–2" }
+    func startOn(_ ch: Int) -> String { pl ? "Start na \(ch)–\(ch + 1)" : "Start on \(ch)–\(ch + 1)" }
+    var cancel: String { pl ? "Anuluj" : "Cancel" }
     var quit: String { pl ? "Zakończ" : "Quit" }
     var about: String { pl ? "Informacje" : "About" }
     var back: String { pl ? "Wróć" : "Back" }
     var checkUpdates: String { pl ? "Sprawdź aktualizacje" : "Check for Updates" }
-    var upToDate: String { pl ? "Aktualna" : "Up to Date" }
+    func upToDate(_ v: String) -> String {
+        pl ? "Masz najnowszą wersję (\(v))." : "You have the latest version (\(v))."
+    }
+    var updateFailed: String {
+        pl ? "GitHub nie podał informacji o wersji. Spróbuj ponownie później."
+            : "GitHub didn't return version information. Try again later."
+    }
+    func updateFound(_ v: String) -> String { pl ? "Dostępna jest wersja \(v)." : "Version \(v) is available." }
+    var updateOffline: String {
+        pl ? "Nie udało się sprawdzić aktualizacji. Sprawdź połączenie z internetem i spróbuj ponownie."
+            : "Couldn't check for updates. Check your internet connection and try again."
+    }
     func version(_ v: String) -> String { pl ? "Wersja \(v)" : "Version \(v)" }
     func built(_ d: String) -> String { pl ? "Zbudowano \(d)" : "Built \(d)" }
     var madeBy: String { pl ? "Przygotował Mary, z pomocą Meta Spark 1.3" : "Made by Mary, with help of Meta Spark 1.3" }
@@ -64,7 +82,7 @@ struct T {
     func updateAvailable(_ v: String) -> String {
         pl ? "dostępna aktualizacja: \(v)" : "update available: \(v)"
     }
-    var download: String { pl ? "pobierz" : "download" }
+    var download: String { pl ? "Pobierz" : "Download" }
 
     // Preflight
     var ffmpegMissing: String { pl ? "Nie znaleziono ffmpeg — odpal: brew install ffmpeg"
@@ -88,6 +106,25 @@ struct T {
         : "Input and output can't be the same device." }
     var deviceGone: String { pl ? "Wybrane urządzenie zniknęło. Wybierz je ponownie w menu."
         : "Selected device disappeared. Pick it again in the menu." }
+    var layoutChanged: String {
+        pl ? "Układ kanałów wyjścia zmienił się podczas uruchamiania. Sprawdź kanały i naciśnij Start ponownie."
+            : "The output's channel layout changed while starting. Check the channels and press Start again."
+    }
+    func routeProblem(_ p: DeviceRules.RouteProblem) -> String {
+        switch p {
+        case .sameDevice:
+            return sameDevice
+        case .unknownLayout:
+            return pl ? "Nie można odczytać składu urządzenia zbiorczego. Sprawdź je w Konfiguratorze MIDI Audio."
+                : "Can't read which devices make up the aggregate device. Check it in Audio MIDI Setup."
+        case .spansDevices:
+            return pl ? "Wybrana para kanałów wyjścia leży na dwóch różnych urządzeniach. Wybierz inną parę."
+                : "The chosen output pair sits on two different devices. Pick another pair."
+        case .driftCorrected:
+            return pl ? "Korekcja dryfu zmienia próbki i psuje AC-3. Wyłącz ją dla urządzenia wyjściowego w Konfiguratorze MIDI Audio."
+                : "Drift correction alters the samples and breaks AC-3. Turn it off for the output device in Audio MIDI Setup."
+        }
+    }
     func onlyChannels(_ n: Int) -> String {
         pl ? "Urządzenie wyjściowe ma tylko \(n) kanałów."
             : "Output device only has \(n) channels."
@@ -96,9 +133,9 @@ struct T {
         pl ? "Urządzenie wejściowe ma tylko \(n) kanałów."
             : "Input device only has \(n) channels."
     }
-    var speakerConfirm: String {
-        pl ? "Kanały 1–2 to głośniki — zakodowany AC-3 to hałas o pełnej skali. Naciśnij Start ponownie, aby potwierdzić."
-            : "Channels 1–2 feed your speakers — encoded AC-3 there is full-scale noise. Press Start again to confirm."
+    func speakerConfirm(_ ch: Int) -> String {
+        pl ? "Kanały \(ch)–\(ch + 1) mogą trafiać na głośniki. Zakodowany AC-3 to tam hałas o pełnej skali."
+            : "Channels \(ch)–\(ch + 1) may feed your speakers. Encoded AC-3 there is full-scale noise."
     }
     func couldNotStart(_ e: String) -> String { pl ? "Nie można uruchomić:\n\(e)" : "Could not start:\n\(e)" }
     var encoderStopped: String { pl ? "koder zakończył działanie" : "encoder stopped" }

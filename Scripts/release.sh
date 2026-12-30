@@ -3,7 +3,7 @@
 # tag, push. Publishing is CI's job: the tag push triggers release.yml, which
 # builds the DMG and creates the GitHub release (CHANGELOG notes). Creating it
 # here too would race that workflow.
-# Usage: Scripts/release.sh <version>   (e.g. Scripts/release.sh 0.2.0)
+# Usage: Scripts/release.sh <version>   (e.g. Scripts/release.sh 0.2.1)
 set -eu
 cd "$(dirname "$0")/.."
 VER="${1:?usage: Scripts/release.sh <version>}"

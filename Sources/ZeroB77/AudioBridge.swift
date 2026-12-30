@@ -32,7 +32,15 @@ final class AudioBridge: @unchecked Sendable {
 
     var prefill: Int {
         get { lock.lock(); defer { lock.unlock() }; return _prefill }
-        set { lock.lock(); _prefill = max(1, min(8, newValue)); lock.unlock() }
+        set {
+            lock.lock()
+            let n = max(1, min(8, newValue))
+            // A bigger buffer only exists once it has filled: pause for that,
+            // unless clock drift already queued enough.
+            if n != _prefill { _rebuffer = _playing && n > _prefill && qCount < n }
+            _prefill = n
+            lock.unlock()
+        }
     }
 
     // Everything below `lock` is shared with the IO threads and the pump.
@@ -40,6 +48,7 @@ final class AudioBridge: @unchecked Sendable {
     private var _prefill: Int
     private var _running = false
     private var _playing = false
+    private var _rebuffer = false  // prefill was raised: refill at the next frame boundary
     private var _drops = 0
     private var _underruns = 0
     private var _inPeak: Float = 0 // max |sample| on input since last stats read
@@ -149,7 +158,7 @@ final class AudioBridge: @unchecked Sendable {
         }
         lock.lock()
         _running = true
-        _playing = false; _drops = 0; _underruns = 0; _inPeak = 0; _failure = nil
+        _playing = false; _rebuffer = false; _drops = 0; _underruns = 0; _inPeak = 0; _failure = nil
         qHead = 0; qCount = 0; curValid = false; curPos = 0
         inWrite = 0; inRead = 0
         lock.unlock()
@@ -322,9 +331,15 @@ final class AudioBridge: @unchecked Sendable {
 
     private func readerLoop(_ enc: EncoderProcess) {
         while isRunning() {
-            let data = enc.stdoutHandle.readData(ofLength: Self.frameBytes)
-            if data.count < Self.frameBytes { break }  // ffmpeg exited
-            pushFrame(data)
+            // readData autoreleases its buffer and this block runs for the
+            // whole stream, so drain per frame (~190 KB/s otherwise).
+            let full = autoreleasepool {
+                let data = enc.stdoutHandle.readData(ofLength: Self.frameBytes)
+                guard data.count == Self.frameBytes else { return false }  // ffmpeg exited
+                pushFrame(data)
+                return true
+            }
+            if !full { break }
         }
     }
 
@@ -382,9 +397,13 @@ final class AudioBridge: @unchecked Sendable {
         let dst = UnsafeMutableRawPointer(outScratch)
         var got = 0
         lock.lock()
-        if !_playing, qCount >= _prefill { _playing = true }
+        if !_playing, qCount >= _prefill { _playing = true; _rebuffer = false }
         while _playing, got < need {
             if !curValid || curPos >= Self.frameBytes {
+                if _rebuffer {
+                    _rebuffer = false; _playing = false; curValid = false
+                    break
+                }
                 if qCount > 0 {
                     memcpy(curFrame, slots + qHead * Self.frameBytes, Self.frameBytes)
                     qHead = (qHead + 1) % Self.slotCount
@@ -494,7 +513,8 @@ final class AudioBridge: @unchecked Sendable {
             // carrying s16 content round-trips exactly.
             let f = p.load(as: Float.self)
             guard !f.isNaN else { return 0 }
-            return Int16(clamping: Int((f * 32768).rounded()))
+            // Clamp as float: Int() traps on infinity and huge values.
+            return Int16(max(-32768, min(32767, (f * 32768).rounded())))
         } else if bytesPerSample == 2 {
             return Int16(littleEndian: p.load(as: Int16.self))
         } else if bytesPerSample == 4 {

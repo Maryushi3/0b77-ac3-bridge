@@ -13,6 +13,8 @@ jobs:
         run: swift build -c release
       - name: Focusrite guard rules (synthetic device)
         run: ./Scripts/guard-test.sh
+      - name: Device rules (no audio hardware)
+        run: ./Scripts/device-test.sh
       - name: Golden test (static encoder == ffmpeg CLI, byte for byte)
         run: |
           brew install ffmpeg
